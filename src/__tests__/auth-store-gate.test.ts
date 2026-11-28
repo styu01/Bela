@@ -1334,6 +1334,8 @@ const R6666_B1_DENY: string[] = [
   'zstd -fpo store/claudeclaw.db /tmp/x', 'zstd -dfT0o store/claudeclaw.db /tmp/x.zst', 'zstdmt -fT1o store/claudeclaw.db /tmp/x',
   'unzstd -fT0o store/claudeclaw.db /tmp/x.zst', 'zstd -fooq /tmp/a store/claudeclaw.db /tmp/x', 'zstd -fDo /tmp/dict store/claudeclaw.db /tmp/x',
   'zstd -fco store/claudeclaw.db /tmp/x', 'pzstd -fo store/claudeclaw.db /tmp/x', 'pzstd -fCo store/claudeclaw.db /tmp/x',
+  // zstd 1.5.7 refuses an attached -oFILE, but production refused it and another version may take it: fail-closed
+  'zstd -d /tmp/x.zst -ostore/claudeclaw.db', 'zstd -dfostore/claudeclaw.db /tmp/x.zst',
   // not measured here: both readings
   'pigz -S -k store/claudeclaw.db', 'pigz -bk store/claudeclaw.db', 'lzip --output=store/claudeclaw.db /tmp/x',
   'lz4 -fBo store/claudeclaw.db /tmp/x', 'plzip -n2 -fo store/claudeclaw.db /tmp/x',

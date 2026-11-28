@@ -2998,11 +2998,15 @@ def _compressor_readings(head: str, cw_) -> list:
                     longs.add(ln)
             elif a.startswith("-") and len(a) > 1:
                 if mode == "zstd":
-                    for ch in a[1:]:
+                    for j, ch in enumerate(a[1:], 1):
                         if ch in vals:
                             k += 1
                             if ch == "o":
                                 o_vals.append(cw_[k] if k < len(cw_) else "")
+                                if a[j + 1:]:
+                                    # zstd 1.5.7 refuses an attached -oFILE (measured: "Incorrect parameter"); read it
+                                    # as the output too, fail-closed, as production did (another version may take it)
+                                    o_vals.append(a[j + 1:])
                         else:
                             letters.add(ch)
                 elif mode == "getopt":
