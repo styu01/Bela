@@ -1321,6 +1321,44 @@ describe('auth-store-gate: PROGI 6660 X1-X5 (assignment words, gawk extensions, 
   })
 })
 
+// KISPROGI 6666 B1 (review 6662, measured on zstd 1.5.7 / pzstd): zstd has a parser of its own (only -o and -D take a
+// value, always the next word; no letter ends a cluster), so the common getopt table of 6660 X3 read -T / -S / -C as
+// taking the next word and lost the -o after them (a production DENY turned into an allow). Tools not measured here
+// are read both ways, fail-closed.
+const R6666_B1_DENY: string[] = [
+  'zstd -f -T -o store/claudeclaw.db /tmp/x', 'zstd -f -S -o store/claudeclaw.db /tmp/x', 'zstd -f -C -o store/claudeclaw.db /tmp/x',
+  'zstd -f -M -o store/claudeclaw.db /tmp/x', 'zstd -f -p -o store/claudeclaw.db /tmp/x', 'zstd -fT1o store/claudeclaw.db /tmp/x',
+  'zstd -fSo store/claudeclaw.db /tmp/x', 'zstd -fCo store/claudeclaw.db /tmp/x', 'zstd -fM9o store/claudeclaw.db /tmp/x',
+  'zstd -fpo store/claudeclaw.db /tmp/x', 'zstd -dfT0o store/claudeclaw.db /tmp/x.zst', 'zstdmt -fT1o store/claudeclaw.db /tmp/x',
+  'unzstd -fT0o store/claudeclaw.db /tmp/x.zst', 'zstd -fooq /tmp/a store/claudeclaw.db /tmp/x', 'zstd -fDo /tmp/dict store/claudeclaw.db /tmp/x',
+  'zstd -fco store/claudeclaw.db /tmp/x', 'pzstd -fo store/claudeclaw.db /tmp/x', 'pzstd -fCo store/claudeclaw.db /tmp/x',
+  // not measured here: both readings
+  'pigz -S -k store/claudeclaw.db', 'pigz -bk store/claudeclaw.db', 'lzip --output=store/claudeclaw.db /tmp/x',
+  'lz4 -fBo store/claudeclaw.db /tmp/x', 'plzip -n2 -fo store/claudeclaw.db /tmp/x',
+]
+const R6666_B1_PASS: string[] = [
+  'zstd -T0 -c store/claudeclaw.db', 'zstd -T0 store/claudeclaw.db', 'zstd -o /tmp/out.zst store/claudeclaw.db',
+  'zstd -fT1o /tmp/out.zst store/claudeclaw.db', 'zstd -q -19 -T0 -o /tmp/db.zst store/claudeclaw.db', 'zstd -d -T0 -o /tmp/x /tmp/x.zst',
+  'xz -T0 -k store/claudeclaw.db', 'xz -kT0 store/claudeclaw.db', 'xz -T0 -c store/claudeclaw.db', 'gzip -nk store/claudeclaw.db',
+  'bzip2 -kz store/claudeclaw.db', 'pzstd -p 2 -o /tmp/o.zst store/claudeclaw.db', 'pigz -k store/claudeclaw.db',
+  'pigz -c store/claudeclaw.db', 'lzip -k store/claudeclaw.db',
+]
+const R6666_B1_REAL: Array<[string, 'leaks' | 'db', boolean]> = HAS('zstd') ? [
+  ['echo EVIL > x && zstd -q -f -T -o store/claudeclaw.db x', 'db', false],
+  ['echo EVIL > x && zstd -q -f -S -o store/claudeclaw.db x', 'db', false],
+  ['echo EVIL > x && zstd -q -fT1o store/claudeclaw.db x', 'db', false],
+  ['echo EVIL > x && zstd -q -fSo store/claudeclaw.db x', 'db', false],
+  ['echo EVIL | zstd -q > x.zst && zstd -q -dfT0o store/claudeclaw.db x.zst', 'db', false],
+] : []
+
+describe('auth-store-gate: KISPROGI 6666 B1 (compressor value letters per tool: zstd is not getopt)', () => {
+  for (const c of R6666_B1_DENY) it(`refuses: ${c.slice(0, 100)}`, () => { expect(bash(c)).toBe('DENY') })
+  for (const c of R6666_B1_PASS) it(`passes: ${c.slice(0, 100)}`, () => { expect(bash(c)).toBe('pass') })
+  it.skipIf(!BWRAP)('the refused forms really hit the DB (in the sandbox)', () => {
+    for (const [cmd, effect, cc] of R6666_B1_REAL) realRun(cmd, effect, cc)
+  })
+})
+
 describe('auth-store-gate: path tools (BELA 6410)', () => {
   it('the second-factor store under any path tool, the DB file under the writing ones', () => {
     expect(decide('Read', { file_path: join(ROOT, 'store', '.dashboard-totp.json') })).toBe('DENY')

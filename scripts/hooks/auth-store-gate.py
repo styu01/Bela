@@ -2779,6 +2779,83 @@ _COMPRESSORS_DELETING = {"gzip", "pigz", "bzip2", "pbzip2", "xz", "lzma", "lzip"
                          # other names; zstdmt / pzstd / unlz4 keep their input unless --rm
                          "uncompress", "zstdmt", "pzstd", "unpigz", "lbzip2", "lbunzip2", "plzip", "unlz4", "pbunzip2"}
 _KEEPING_UNLESS_RM = ("zstd", "unzstd", "zstdmt", "pzstd", "lz4", "unlz4")
+# KISPROGI 6666 B1 (measured 2026-11-28 on the installed gzip, xz 5, bzip2, zstd 1.5.7 and pzstd; their --help agrees):
+# the short options that take a value. getopt-style tools end a cluster at such a letter, and the rest of the word or
+# the next word is the value ("-fSc" is the suffix "c"). zstd has a parser of its own: only -o and -D take a value,
+# always the NEXT word (each such letter one more word, in order), no letter ends the cluster, and -T# / -M# / -B# /
+# -b# / -e# / -i# carry an attached number only (-fT1o OUT, -fSo OUT and -f -T -o OUT all write OUT). The common
+# "SobpTMFCD" table of PROGI 6660 X3 read -T / -S / -C as taking the next word and so lost the -o after them.
+_COMP_GETOPT_VALUES = {"gzip": "S", "gunzip": "S", "uncompress": "S", "bzip2": "", "bunzip2": "",
+                       "xz": "SFCTM", "unxz": "SFCTM", "lzma": "SFCTM", "unlzma": "SFCTM", "pzstd": "op"}
+_COMP_ZSTD = ("zstd", "unzstd", "zstdmt")
+# a tool not measured here (pigz, lzip, plzip, lz4, pbzip2, lbzip2, compress ...): any letter some such tool gives a
+# value (pigz -b / -p / -S, lzip -b / -m / -o / -s / -S, plzip -B / -n, lz4 -B, pbzip2 -b / -m / -p, lbzip2 -n ...)
+_COMP_ANY_VALUES = "SobpTMFCDBmsn"
+
+
+def _compressor_readings(head: str, cw_) -> list:
+    """KISPROGI 6666 B1: the readings of a compressor's words, each (letters, long options, suffixes, outputs). A
+    measured tool has exactly one. A tool not measured here has two: getopt with _COMP_ANY_VALUES (a cluster ends
+    early, the next word may be a value) and an open one (no letter ends a cluster and no word is skipped; an S / o
+    value is the rest of the word AND the next word). The caller keeps the input only when every reading keeps it
+    and counts every reading's suffixes and outputs, so either reading refusing refuses."""
+    if head in _COMP_ZSTD:
+        modes = [("zstd", "oD")]
+    elif head in _COMP_GETOPT_VALUES:
+        modes = [("getopt", _COMP_GETOPT_VALUES[head])]
+    else:
+        modes = [("getopt", _COMP_ANY_VALUES), ("open", "So")]
+    out = []
+    for mode, vals in modes:
+        letters, longs, sufs, o_vals = set(), set(), [], []
+        k = 0
+        while k < len(cw_):
+            a = cw_[k]
+            if a == "--":
+                break
+            if a.startswith("--") and len(a) > 2:
+                ln, eq, lv = a.partition("=")
+                is_suf = len(ln) >= 4 and "--suffix".startswith(ln)
+                # lzip / plzip --output (not one of the measured tools: zstd 1.5.7 refuses --output=)
+                is_out = mode != "zstd" and head not in _COMP_GETOPT_VALUES and len(ln) >= 5 and "--output".startswith(ln)
+                if is_suf or is_out:
+                    if not eq:
+                        k += 1
+                        lv = cw_[k] if k < len(cw_) else ""
+                    (sufs if is_suf else o_vals).append(lv)
+                else:
+                    longs.add(ln)
+            elif a.startswith("-") and len(a) > 1:
+                if mode == "zstd":
+                    for ch in a[1:]:
+                        if ch in vals:
+                            k += 1
+                            if ch == "o":
+                                o_vals.append(cw_[k] if k < len(cw_) else "")
+                        else:
+                            letters.add(ch)
+                elif mode == "getopt":
+                    for j in range(1, len(a)):
+                        if a[j] in vals:
+                            v = a[j + 1:]
+                            if not v:
+                                k += 1
+                                v = cw_[k] if k < len(cw_) else ""
+                            if a[j] == "S":
+                                sufs.append(v)
+                            elif a[j] == "o":
+                                o_vals.append(v)
+                            break
+                        letters.add(a[j])
+                else:
+                    for j in range(1, len(a)):
+                        letters.add(a[j])
+                        if a[j] in vals:
+                            cands = ([a[j + 1:]] if a[j + 1:] else []) + ([cw_[k + 1]] if k + 1 < len(cw_) else [])
+                            (sufs if a[j] == "S" else o_vals).extend(cands)
+            k += 1
+        out.append((letters, longs, sufs, o_vals))
+    return out
 _TAR_SHELL_OPTS = {"--to-command", "--use-compress-program", "-I", "--rsh-command", "--info-script", "-F",
                    "--new-volume-script"}
 
@@ -3202,42 +3279,19 @@ def _check_pipeline(pipeline, cwd: str, depth: int, bodies, sub_text) -> None:
             # -k / --keep / -c / --stdout / -t / -l)
             flags = [_unmark(a) for a in args if _unmark(a).startswith("-")]
             # PROGI 6660 X3 (measured: gunzip -fS .x / -fS.x / -f --suf .x store/<db>.x replace the DB): a short
-            # cluster ends at a letter with a value (-S SUF, -o OUT, -b / -p / -T / -M / -F / -C / -D N), the rest
-            # of the word (or the next word) is that value, so "-fSc" is -f with the suffix "c", not -c
-            cw_ = [_unmark(a) for a in args]
-            letters, sufs, o_vals, longs = set(), [], [], set()
-            k_ = 0
-            while k_ < len(cw_):
-                a_ = cw_[k_]
-                if a_ == "--":
-                    break
-                if a_.startswith("--") and len(a_) > 2:
-                    ln_, leq_, lv_ = a_.partition("=")
-                    if len(ln_) >= 4 and "--suffix".startswith(ln_):
-                        if not leq_:
-                            k_ += 1
-                            lv_ = cw_[k_] if k_ < len(cw_) else ""
-                        sufs.append(lv_)
-                    else:
-                        longs.add(ln_)
-                elif a_.startswith("-") and len(a_) > 1:
-                    for j_ in range(1, len(a_)):
-                        if a_[j_] in "SobpTMFCD":
-                            v_ = a_[j_ + 1:]
-                            if not v_:
-                                k_ += 1
-                                v_ = cw_[k_] if k_ < len(cw_) else ""
-                            if a_[j_] == "S":
-                                sufs.append(v_)
-                            elif a_[j_] == "o":
-                                o_vals.append(v_)
-                            break
-                        letters.add(a_[j_])
-                k_ += 1
+            # cluster of a getopt tool ends at a letter with a value, the rest of the word (or the next word) is that
+            # value, so "-fSc" is -f with the suffix "c", not -c
+            # KISPROGI 6666 B1: which letters take a value depends on the tool (see _compressor_readings); a tool not
+            # measured here is read several ways, and only what every reading agrees on keeps the input / writes to
+            # stdout, while every reading's suffixes and outputs count
+            readings = _compressor_readings(head, [_unmark(a) for a in args])
+            sufs = [s_ for r_ in readings for s_ in r_[2]]
+            o_vals = [o_ for r_ in readings for o_ in r_[3]]
 
-            def _long_in(*names) -> bool:
+            def _long_in(longs, *names) -> bool:
                 return any(len(x) >= 4 and n.startswith(x) for x in longs for n in names)
-            keep = bool(letters & set("kctl")) or _long_in("--keep", "--stdout", "--to-stdout", "--test", "--list")
+            keep = all(bool(r_[0] & set("kctl")) or _long_in(r_[1], "--keep", "--stdout", "--to-stdout", "--test", "--list")
+                       for r_ in readings)
             if head in _KEEPING_UNLESS_RM and "--rm" not in flags:
                 keep = True
             if not keep:
@@ -3246,15 +3300,16 @@ def _check_pipeline(pipeline, cwd: str, depth: int, bodies, sub_text) -> None:
                         _deny(f"{head} a dashboard adatbazisan vagy a store mappan (a forrasfajlt torli)")
             # the output: decompressing writes the name without its suffix (store/claudeclaw.db.gz -> the DB; measured:
             # gunzip -f replaces an existing file, -k keeps the input but still writes), zstd / lz4 -o FILE, lz4 IN OUT
-            to_stdout = bool(letters & set("ctl")) or _long_in("--stdout", "--to-stdout", "--test", "--list")
+            to_stdout = all(bool(r_[0] & set("ctl")) or _long_in(r_[1], "--stdout", "--to-stdout", "--test", "--list")
+                            for r_ in readings)
             # KISPROGI 6651 W6: -S / --suffix SUF (gzip, xz family): decompressing strips that suffix too (measured:
             # gunzip -f -S .x store/<db>.x replaces the DB); PROGI 6660 X3: parsed above
             outs = [] if to_stdout else [o_ for o_ in (re.sub(r"\.(?:gz|z|Z|bz2|xz|lzma|zst|lz|lz4)$", "", d)
                                                          for d in pos_args) if o_ not in pos_args]
             if not to_stdout:
                 outs += [d[:-len(x)] for d in pos_args for x in sufs if x and d.endswith(x) and len(d) > len(x)]
-            if head in _KEEPING_UNLESS_RM:
-                outs += o_vals
+            # zstd / pzstd -o FILE (measured: a later -o wins over -c), and -o / --output of a tool not measured here
+            outs += o_vals
             if head in ("lz4", "unlz4") and len(pos_args) == 2 and not any(f in ("-m", "--multiple") for f in flags):
                 outs.append(pos_args[1])
             for o_ in outs:
