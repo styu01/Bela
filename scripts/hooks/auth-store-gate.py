@@ -1557,10 +1557,11 @@ def _strip_heredocs(cmd: str):
     return "".join(out), bodies, meta
 
 
-def _heredoc_substitutions(body: str):
+def _heredoc_substitutions(body: str, funsubs=None):
     """The $(...) and `...` parts of an UNQUOTED heredoc body: bash runs them when the heredoc is read (KISPROGI 6539
     Q3: cat <<EOF + $(rm store/claudeclaw.db)). Quotes in the body are plain text (it's $(cmd) still runs); a backslash
-    escapes $ and ` there."""
+    escapes $ and ` there. funsubs (a list): gets the bodies of the ${ ...; } / ${| ...; } parts, which run in the
+    current shell (PROGI 6675 R1)."""
     subs, i, n = [], 0, len(body)
     while i < n:
         c = body[i]
@@ -1570,6 +1571,8 @@ def _heredoc_substitutions(body: str):
         if _is_funsub(body, i):
             end, closed = _funsub_end(body, i + 3)
             subs.append(body[i + 3:end - 1] if closed else body[i + 3:])
+            if funsubs is not None:
+                funsubs.append(subs[-1])
             i = end
             continue
         if body.startswith("$(", i) and not body.startswith("$((", i):
@@ -1639,9 +1642,10 @@ def _is_funsub(cmd: str, i: int) -> bool:
     return cmd.startswith("${", i) and i + 2 < len(cmd) and cmd[i + 2] in " \t\n|"
 
 
-def _strip_substitutions(cmd: str):
+def _strip_substitutions(cmd: str, funsubs=None):
     """$(...), `...`, <(...), >(...) and ${ ...; } / ${| ...; } (KISPROGI 6666) out of the text (not inside single
-    quotes): (text, [executed contents])."""
+    quotes): (text, [executed contents]). funsubs (a list): gets the indexes of the ${ ...; } / ${| ...; } contents;
+    unlike the others they run in the CURRENT shell, so their cd stays (PROGI 6675 R1)."""
     out, subs, i, sq, dq = [], [], 0, False, False
     while i < len(cmd):
         c = cmd[i]
@@ -1656,6 +1660,8 @@ def _strip_substitutions(cmd: str):
         if not sq and _is_funsub(cmd, i):
             end, closed = _funsub_end(cmd, i + 3)
             subs.append(cmd[i + 3:end - 1] if closed else cmd[i + 3:])
+            if funsubs is not None:
+                funsubs.append(len(subs) - 1)
             out.append(f"__SUBST{len(subs) - 1}__")
             i = end
             continue
@@ -2492,8 +2498,10 @@ def check_bash(cmd: str, cwd: str, depth: int = 0, best_effort: bool = False) ->
     text, bodies, hmeta = _strip_heredocs(cmd)
     _resolve_heredoc_refs(bodies, hmeta)
     text = _decode_dollar_quotes(text)
-    text, subs = _strip_substitutions(text)
+    fs_idx = []
+    text, subs = _strip_substitutions(text, fs_idx)
     sub_text = {f"__SUBST{k}__": sub for k, sub in enumerate(subs)}
+    fx = {f"__SUBST{k}__": subs[k] for k in fs_idx}
     try:
         pipes, ends = _pipelines(_tokens(text))
     except ValueError:
@@ -2512,12 +2520,12 @@ def check_bash(cmd: str, cwd: str, depth: int = 0, best_effort: bool = False) ->
     _HD_STACK.append((bodies, hmeta))
     try:
         if pipes is not None:
-            sets, every = _cwd_sets(pipes, ends, [cwd], cmd, sub_text, bodies, depth)
+            sets, every = _cwd_sets(pipes, ends, [cwd], cmd, sub_text, bodies, depth, fx, hmeta)
         else:
             sets, every = [], {cwd: None}
         checks = [(pipes, sets)]
         for p_, e_ in readings[1:]:
-            s2_, ev2_ = _cwd_sets(p_, e_, [cwd], cmd, sub_text, bodies, depth)
+            s2_, ev2_ = _cwd_sets(p_, e_, [cwd], cmd, sub_text, bodies, depth, fx, hmeta)
             every = {**every, **ev2_}
             checks.append((p_, s2_))
         for s_ in subs:
@@ -2573,7 +2581,17 @@ def _check_pipeline_at(pipeline, c, cands, depth: int, bodies, sub_text) -> None
             raise
 
 
-def _cwd_sets(pipes, ends, start, cmd: str, sub_text, bodies, depth: int):
+def _funsub_new_places(body: str, cur, depth: int):
+    """PROGI 6675 R1: the places a bash 5.3 ${ ...; } / ${| ...; } body may leave the CURRENT shell in (measured, bash
+    5.3.9: echo ${ cd sub; }; pwd prints sub) that are not among the places it started from. Too deep: unknown."""
+    if not body.strip():
+        return []
+    if depth >= 4:
+        return [UNKNOWN_CWD]
+    return [p for p in _cwd_effect(body, cur, depth) if p not in cur]
+
+
+def _cwd_sets(pipes, ends, start, cmd: str, sub_text, bodies, depth: int, fx=None, hmeta=None):
     """KISPROGI 6524 V2/P5: the cwd is a SET of places a command may run in. A cd adds its target and does not drop the
     old place (it may fail: a missing folder; it may sit in a branch, a function body, a background job or a case
     arm); only the commands joined to it by && run in the target alone (they run only if it succeeded), and only when
@@ -2581,10 +2599,15 @@ def _cwd_sets(pipes, ends, start, cmd: str, sub_text, bodies, depth: int):
     so B runs where A ran when A succeeds). cd - / ~- / popd add an unknown place, and every path is checked under
     every candidate. A subshell's own cds end with it. KISPROGI 6539 Q5: eval's words are shell (their cd counts), and
     source / . of a substitution, of stdin or of a file adds an unknown place (plus what a known text does).
+    PROGI 6675 R1: a bash 5.3 ${ ...; } / ${| ...; } body (fx: marker -> body, also in an unquoted heredoc's body;
+    hmeta: the heredocs' quoting) runs in the current shell, so its cd stays: fail-closed, once a command holds one
+    that may leave elsewhere, that command and every later one on the line may run in the union of the places so far,
+    the new ones and an unknown place (the cwd effect is not tracked word by word or through subshells there).
     Returns (per pipeline: its candidate list or None for a subshell marker, every place ever reached)."""
     sets, every = [], dict.fromkeys(start)
     cur, base, stack, andor_ok = list(start), list(start), [], True
     overflow_risky = None
+    sticky = []
     for pl, end in zip(pipes, ends):
         if pl == [[SUBSHELL_OPEN]]:
             stack.append((cur, base, andor_ok))
@@ -2598,6 +2621,23 @@ def _cwd_sets(pipes, ends, start, cmd: str, sub_text, bodies, depth: int):
             andor_ok = False if end == "||" else (andor_ok if end == "&&" else True)
             sets.append(None)
             continue
+        run = []
+        for member in pl:
+            for t in member:
+                t = str(t)
+                run += [fx[mk] for mk in re.findall(r"__SUBST\d+__", t) if fx and mk in fx]
+                for hm in _MARKER_RX.findall(t):
+                    hb = (bodies or {}).get(hm, "")
+                    if hb and not (hmeta or {}).get(hm, {}).get("quoted", False):
+                        _heredoc_substitutions(hb, run)
+        for body in run:
+            new = _funsub_new_places(body, cur, depth)
+            if new:
+                sticky = list(dict.fromkeys(sticky + new + [UNKNOWN_CWD]))
+        if sticky:
+            cur = list(dict.fromkeys(cur + sticky))
+            base = list(dict.fromkeys(base + sticky))
+            every.update(dict.fromkeys(sticky))
         sets.append(cur)
         targets = effect = None
         if len(pl) == 1:
@@ -2667,7 +2707,8 @@ def _cwd_effect(text: str, start, depth: int):
     """Every place a piece of shell text (eval's words, a sourced text) may leave the cwd in, from the start places."""
     try:
         t, b, m = _strip_heredocs(text)
-        t, subs = _strip_substitutions(_decode_dollar_quotes(t))
+        fs_idx = []
+        t, subs = _strip_substitutions(_decode_dollar_quotes(t), fs_idx)
         pipes, ends = _pipelines(_tokens(t))
         # KISPROGI 6666 B2: the joined NAME[ ... ]= reading may leave the cwd elsewhere (eval 'A[0;]=1 cd store')
         jt, unterminated = _join_subscript_words(t)
@@ -2678,7 +2719,8 @@ def _cwd_effect(text: str, start, depth: int):
         return list(dict.fromkeys(list(start) + [UNKNOWN_CWD]))
     every = {}
     for p_, e_ in readings:
-        _sets, ev_ = _cwd_sets(p_, e_, list(start), text, {f"__SUBST{k}__": s_ for k, s_ in enumerate(subs)}, b, depth + 1)
+        _sets, ev_ = _cwd_sets(p_, e_, list(start), text, {f"__SUBST{k}__": s_ for k, s_ in enumerate(subs)}, b, depth + 1,
+                               {f"__SUBST{k}__": subs[k] for k in fs_idx}, m)
         every.update(ev_)
     return list(every)
 

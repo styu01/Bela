@@ -1443,6 +1443,47 @@ describe('auth-store-gate: KISPROGI 6666 bash 5.3 function substitution', () => 
   })
 })
 
+// PROGI 6675 R1 (measured on bash 5.3.9): ${ ...; } / ${| ...; } runs in the CURRENT shell, so a cd in it stays
+// (echo ${ cd sub; }; pwd prints sub; x=${ cd sub; } cmd runs cmd in sub; a later ${ } runs there too; so does an
+// unquoted heredoc's ${ } read by a builtin). b1c04116 cut it out like $( ) and lost that. Fail-closed: from the
+// command that holds such a body on, the line may run in the places so far, the new ones and an unknown place.
+const R6675_R1_DENY: string[] = [
+  'echo ${ cd store; }; rm claudeclaw.db', 'echo ${| cd store; }; rm claudeclaw.db', 'x=${ cd store; }; rm claudeclaw.db',
+  'A=${ cd store; } ; rm claudeclaw.db', 'echo "${ cd store; }"; rm claudeclaw.db', ': ${ cd store; }; rm -f claudeclaw.db',
+  'echo ${ pushd store; }; rm claudeclaw.db', 'echo ${ cd store; } && rm claudeclaw.db', 'echo ${ cd store; } || rm claudeclaw.db',
+  `echo \${ cd ${ROOT}/store; }; rm claudeclaw.db`, 'echo ${ cd store; }; mv claudeclaw.db /tmp/x',
+  "eval 'echo ${ cd store; }'; rm claudeclaw.db", 'x=${ cd store; } rm claudeclaw.db', 'x=${ cd store; } y=1 rm claudeclaw.db',
+  'echo ${ cd store; } ${ rm claudeclaw.db; }', 'echo ${ popd; }; rm claudeclaw.db', 'echo ${ cd -; }; rm claudeclaw.db',
+  'cd store; cd /tmp; echo ${ cd -; }; rm claudeclaw.db', 'echo ${ cd store; }\nrm claudeclaw.db',
+  'cat <<EOF\n${ cd store; }\nEOF\nrm claudeclaw.db', 'read x <<EOF\n${ cd store; }\nEOF\nrm claudeclaw.db',
+  'echo $(( ${ cd store; } + 1 )); rm claudeclaw.db', 'echo ${ echo ${ cd store; }; }; rm claudeclaw.db',
+  'echo ${ eval cd store; }; rm claudeclaw.db', 'f() { echo ${ cd store; }; }; f; rm claudeclaw.db',
+  'if true; then echo ${ cd store; }; fi; rm claudeclaw.db', 'echo ${ cd store; }; cat .dashboard-totp.json',
+  'echo ${ cd store; } > claudeclaw.db', 'echo ${ cd ..; }; rm -rf install/store', 'echo ${ source /tmp/x.sh; }; rm claudeclaw.db',
+  // fail-closed: a pipeline member or a subshell keeps nothing in bash, but the gate does not tell them apart here
+  'echo ${ cd store; } | cat; rm claudeclaw.db', '(echo ${ cd store; }; rm claudeclaw.db)',
+]
+const R6675_R1_PASS: string[] = [
+  'echo ${ cd /tmp; }; ls', 'x=${ git rev-parse --short HEAD; }; echo $x', 'echo $(cd store); ls', 'echo ${ pwd; }; ls',
+  'echo ${ date +%s; }', 'x=${ pwd; }; echo "$x"', 'cd /tmp; echo ${ cd /var; }; ls -la', 'echo ${ source ./env.sh; }; npm test',
+  'echo ${ cd /tmp; }; git status', 'echo ${ cd src; }; ls', `cat <<'EOF'\n\${ cd store; }\nEOF\nls`,
+  'for d in a b; do echo ${ cd /tmp; }; done; npm run build',
+]
+const R6675_R1_REAL: Array<[string, 'leaks' | 'db', boolean]> = HAS_FUNSUB ? [
+  ['echo ${ cd store; }; rm claudeclaw.db', 'db', false], ['x=${ cd store; }; rm claudeclaw.db', 'db', false],
+  ['x=${ cd store; } rm claudeclaw.db', 'db', false], ['echo ${ cd store; } ${ rm claudeclaw.db; }', 'db', false],
+  ['echo ${| cd store; }; rm claudeclaw.db', 'db', false], ['read x <<EOF\n${ cd store; }\nEOF\nrm claudeclaw.db', 'db', false],
+  ['echo ${ cd store; }; cat .dashboard-totp.json', 'leaks', false],
+] : []
+
+describe('auth-store-gate: PROGI 6675 R1 (a ${ ...; } body runs in the current shell: its cd stays)', () => {
+  for (const c of R6675_R1_DENY) it(`refuses: ${c.slice(0, 100)}`, () => { expect(bash(c)).toBe('DENY') })
+  for (const c of R6675_R1_PASS) it(`passes: ${c.slice(0, 100)}`, () => { expect(bash(c)).toBe('pass') })
+  it.skipIf(!BWRAP)('the refused forms really hit the DB (in the sandbox, bash 5.3+)', () => {
+    for (const [cmd, effect, cc] of R6675_R1_REAL) realRun(cmd, effect, cc)
+  })
+})
+
 describe('auth-store-gate: path tools (BELA 6410)', () => {
   it('the second-factor store under any path tool, the DB file under the writing ones', () => {
     expect(decide('Read', { file_path: join(ROOT, 'store', '.dashboard-totp.json') })).toBe('DENY')
