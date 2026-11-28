@@ -275,7 +275,7 @@ def _unwrap(words):
     """Walk the assignments and wrappers before a command word (WRAPPER_SPECS). Returns a dict: idx (the command
     word's index, len(words) when there is none), chdirs (each folder value a wrapper moves the command to, None for a
     place not known here), splits (env -S strings), shells (flock -c texts), assigns ([(NAME, VALUE)] before the
-    command, the env wrapper's too), wrappers (their names), appends (the names a NAME+=VALUE word appends to)."""
+    command, the env wrapper's too), wrappers (their names), appends ([(NAME, VALUE)] of the NAME+=VALUE words)."""
     out = {"chdirs": [], "splits": [], "shells": [], "assigns": [], "wrappers": [], "writes": [], "appends": []}
     i = 0
     while i < len(words):
@@ -288,7 +288,7 @@ def _unwrap(words):
                 name_, val_, app_ = _split_assign(w)
                 out["assigns"].append((name_, val_))
                 if app_:
-                    out["appends"].append(name_)
+                    out["appends"].append((name_, val_))
             i += 1
             continue
         if os.path.basename(w) == "tmux":
@@ -2724,6 +2724,21 @@ def _cd_targets(cur, head: str, args, cmd: str):
     return list(out)
 
 
+_PROMPT_ESC_RX = re.compile(r"\\([0-7]{1,3}|.)", re.S)
+
+
+def _prompt_decoded(v: str) -> str:
+    """KISPROGI 6666: bash decodes a prompt string's backslash escapes BEFORE it expands it (measured, bash 5:
+    PS4='\\044(\\145cho X)' and PS4='$(\\145cho X)' run "echo X" under bash -x): \\nnn octal, \\\\, \\[ \\],
+    \\a \\e \\n \\r. The other escapes (\\u \\w \\t ...) print the session's data and stay as they are."""
+    def rep(m):
+        e = m.group(1)
+        if e[0] in "01234567":
+            return chr(int(e, 8) & 0xFF)
+        return {"\\": "\\", "[": "", "]": "", "a": "\a", "e": "\x1b", "n": "\n", "r": "\r"}.get(e, "\\" + e)
+    return _PROMPT_ESC_RX.sub(rep, v)
+
+
 def _runs_as_shell(name: str) -> bool:
     """KISPROGI 6651 W1-W3: a variable whose value some program runs (or expands) as shell text."""
     return (name in _ENV_COMMAND_VARS or bool(re.fullmatch(r"GIT_CONFIG_VALUE_\d+|PS[0-4]|BASH_FUNC_.+(?:%%|\(\))", name))
@@ -2791,10 +2806,18 @@ def _env_command_checks(toks, head: str, args, cwd: str, depth: int, herestr=(),
                 name_, val_, app_ = _split_assign(_unmark(a))
                 pairs.append((name_, val_))
                 if app_:
-                    appends.append(name_)
-    for n in appends:
+                    appends.append((name_, val_))
+    for n, v in appends:
         # PROGI 6660 X1 (measured: GIT_EDITOR+='rm -rf store' git commit): the value is the earlier one (not seen
         # here) with this text after it
+        # KISPROGI 6666 (BELA 6666 option): a prompt string (PS0-PS4) is only expanded, never run as a whole. An
+        # appended text is fine when, also after its escapes are decoded (measured: PS4='\044(...)' runs it), it can
+        # neither open nor close a substitution with the earlier value: no ` ( ) { } quote, no $ before anything but
+        # a blank, no backslash-newline, no substitution cut out here. export PS1+='$ ' passes.
+        if re.fullmatch(r"PS[0-4]", n):
+            d_ = _prompt_decoded(v)
+            if not re.search(r"[`(){}'\"]|\$[^ ]|\\\n|__SUBST\d+__", v + " " + d_):
+                continue
         if _runs_as_shell(n):
             _deny(f"hozzafuzes (+=) egy parancskent futo valtozohoz ({n}): a korabbi erteke itt nem lathato")
     if head in ("printf", "read"):
@@ -2826,8 +2849,10 @@ def _env_command_checks(toks, head: str, args, cwd: str, depth: int, herestr=(),
     for n, v in pairs:
         if re.fullmatch(r"PS[0-4]", n) and v:
             # W3: a prompt string is expanded (its $(...) and `...` run) when bash prints it (PS4 under -x)
+            # KISPROGI 6666: after its escapes are decoded (PS4='$(r\\155 -rf store)' runs rm)
             for c in places:
-                check_bash(v, c, depth + 1, best_effort=True)
+                for t_ in dict.fromkeys([v, _prompt_decoded(v)]):
+                    check_bash(t_, c, depth + 1, best_effort=True)
         if n in ("BASH_ENV", "ENV") and v and sub_text:
             # W3: a non-interactive bash (BASH_ENV) / sh -i (ENV) runs that file first; <(...) makes it the output
             for mk in re.findall(r"__SUBST\d+__", v):

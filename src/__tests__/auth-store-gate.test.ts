@@ -1390,6 +1390,32 @@ describe('auth-store-gate: KISPROGI 6666 B2 (NAME[ ... ]= read as one word up to
   })
 })
 
+// KISPROGI 6666 (BELA 6666 option): a prompt string append is fine when it can neither open nor close a substitution
+// with the earlier value. And bash decodes a prompt string's \nnn escapes BEFORE expanding it (measured:
+// PS4='$(r\155 -rf store)' bash -x runs rm), so the W3 check reads the decoded text too.
+const R6666_PS_DENY: string[] = [
+  `export PS4+='$(rm -rf store)'`, "export PS4+='`rm -rf store`'", String.raw`export PS4+='\044(rm -rf store)'`,
+  `PS4+='(rm -rf store)' bash -x -c true`, `export PROMPT_COMMAND+='; rm -rf store'`,
+  `export PS4+="x' ; rm -rf store)"`, String.raw`export PS4+='\051; rm -rf store'`, String.raw`export PS4+='rm -rf store\140'`,
+  String.raw`PS4='$(r\155 -rf store)' bash -x -c true`, String.raw`PS4='\044(r\155 -rf store)' bash -x -c true`,
+  String.raw`export PS4='\044(\162m -rf store)'; bash -x -c true`, "PS4='`r\\155 -rf store`' bash -x -c true",
+]
+const R6666_PS_PASS: string[] = [
+  `export PS1+='$ '`, String.raw`export PS1+='\u@\h \w\$ '`, `PS4+='+ ' bash -x -c true`, String.raw`PS4='+ \t ' bash -x -c true`,
+  String.raw`export PS1='\u@\h:\w\$ '`,
+]
+const R6666_PS_REAL: Array<[string, 'leaks' | 'db', boolean]> = [
+  [String.raw`PS4='$(r\155 -rf store)' bash -x -c true`, 'db', false], [String.raw`PS4='\044(r\155 -rf store)' bash -x -c true`, 'db', false],
+]
+
+describe('auth-store-gate: KISPROGI 6666 prompt strings (appends, decoded escapes)', () => {
+  for (const c of R6666_PS_DENY) it(`refuses: ${c.slice(0, 100)}`, () => { expect(bash(c)).toBe('DENY') })
+  for (const c of R6666_PS_PASS) it(`passes: ${c.slice(0, 100)}`, () => { expect(bash(c)).toBe('pass') })
+  it.skipIf(!BWRAP)('the refused forms really hit the DB (in the sandbox)', () => {
+    for (const [cmd, effect, cc] of R6666_PS_REAL) realRun(cmd, effect, cc)
+  })
+})
+
 describe('auth-store-gate: path tools (BELA 6410)', () => {
   it('the second-factor store under any path tool, the DB file under the writing ones', () => {
     expect(decide('Read', { file_path: join(ROOT, 'store', '.dashboard-totp.json') })).toBe('DENY')
