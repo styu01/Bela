@@ -1567,6 +1567,11 @@ def _heredoc_substitutions(body: str):
         if c == "\\":
             i += 2
             continue
+        if _is_funsub(body, i):
+            end, closed = _funsub_end(body, i + 3)
+            subs.append(body[i + 3:end - 1] if closed else body[i + 3:])
+            i = end
+            continue
         if body.startswith("$(", i) and not body.startswith("$((", i):
             end, closed = _substitution_end(body, i + 2)
             subs.append(body[i + 2:end - 1] if closed else body[i + 2:])
@@ -1604,8 +1609,39 @@ def _substitution_end(cmd: str, j: int):
     return j, depth == 0
 
 
+def _funsub_end(cmd: str, j: int):
+    """KISPROGI 6666: the end of a bash 5.3 function substitution whose body starts at j (after "${ " / "${|"): the
+    index after its matching "}" and whether it closed. Braces nest, quotes and a backslash hide them (measured:
+    echo pre${ echo "}"; }post prints pre}post)."""
+    depth, q1, q2, n = 1, False, False, len(cmd)
+    while j < n and depth:
+        d = cmd[j]
+        if d == "\\" and not q1:
+            j += 2
+            continue
+        if d == "'" and not q2:
+            q1 = not q1
+        elif d == '"' and not q1:
+            q2 = not q2
+        elif not q1 and not q2:
+            if d == "{":
+                depth += 1
+            elif d == "}":
+                depth -= 1
+        j += 1
+    return min(j, n), depth == 0
+
+
+def _is_funsub(cmd: str, i: int) -> bool:
+    """KISPROGI 6666 (measured, bash 5.3.9 here: echo ${ echo X; }, "${ echo X; }", ${<tab>echo X; }, ${| REPLY=X; }
+    and an unquoted heredoc's ${ echo X; } all run echo): "${" followed by a blank, a newline or "|" opens a
+    function substitution, a command run in the current shell (${(...)} stays a bad substitution)."""
+    return cmd.startswith("${", i) and i + 2 < len(cmd) and cmd[i + 2] in " \t\n|"
+
+
 def _strip_substitutions(cmd: str):
-    """$(...), `...`, <(...), >(...) out of the text (not inside single quotes): (text, [executed contents])."""
+    """$(...), `...`, <(...), >(...) and ${ ...; } / ${| ...; } (KISPROGI 6666) out of the text (not inside single
+    quotes): (text, [executed contents])."""
     out, subs, i, sq, dq = [], [], 0, False, False
     while i < len(cmd):
         c = cmd[i]
@@ -1617,6 +1653,12 @@ def _strip_substitutions(cmd: str):
             sq = not sq
         elif c == '"' and not sq:
             dq = not dq
+        if not sq and _is_funsub(cmd, i):
+            end, closed = _funsub_end(cmd, i + 3)
+            subs.append(cmd[i + 3:end - 1] if closed else cmd[i + 3:])
+            out.append(f"__SUBST{len(subs) - 1}__")
+            i = end
+            continue
         if not sq and (cmd.startswith("$(", i) or (not dq and cmd[i:i + 2] in ("<(", ">("))) and not cmd.startswith("$((", i):
             depth, j, q1, q2 = 1, i + 2, False, False
             while j < len(cmd) and depth:

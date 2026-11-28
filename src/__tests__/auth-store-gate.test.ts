@@ -1078,6 +1078,8 @@ const R6632_PASS: string[] = [
   `python3 -c "import pathlib; print(sorted(pathlib.Path('.').rglob('*.db')))"`,
 ]
 const HAS = (tool: string) => spawnSync('sh', ['-c', `command -v ${tool}`]).status === 0
+// KISPROGI 6666: bash 5.3+ runs ${ cmd; } (function substitution)
+const HAS_FUNSUB = spawnSync('bash', ['-c', 'echo ${ echo y; }'], { encoding: 'utf-8' }).stdout.trim() === 'y'
 const R6632_REAL: Array<[string, 'leaks' | 'db', boolean]> = [
   ['gzip store/claudeclaw.db', 'db', false], ['tar -cf x.tar --remove-files store', 'db', false],
   [`perl -pi -e 's/D/X/' store/claudeclaw.db`, 'db', false], [`awk -v x=1 '{print > FILENAME}' store/claudeclaw.db`, 'db', false],
@@ -1413,6 +1415,29 @@ describe('auth-store-gate: KISPROGI 6666 prompt strings (appends, decoded escape
   for (const c of R6666_PS_PASS) it(`passes: ${c.slice(0, 100)}`, () => { expect(bash(c)).toBe('pass') })
   it.skipIf(!BWRAP)('the refused forms really hit the DB (in the sandbox)', () => {
     for (const [cmd, effect, cc] of R6666_PS_REAL) realRun(cmd, effect, cc)
+  })
+})
+
+// KISPROGI 6666: bash 5.3 function substitution (${ cmd; } / ${| cmd; }) runs its body, also inside "..." and in an
+// unquoted heredoc (measured on the bash 5.3.9 here); it was not taken out as a substitution, so its body went unseen.
+const R6666_FS_DENY: string[] = [
+  'echo ${ rm store/claudeclaw.db; }', 'echo "${ rm store/claudeclaw.db; }"', 'echo ${\trm store/claudeclaw.db; }',
+  `PS4='\${ rm -rf store; }' bash -x -c true`, 'cat <<EOF\n${ rm store/claudeclaw.db; }\nEOF', `echo \${ echo '}'; rm -rf store; }`,
+  'echo ${ rm -rf store; }', 'x=${ rm -rf store; }',
+]
+const R6666_FS_PASS: string[] = [
+  `cat <<'EOF'\n\${ rm store/claudeclaw.db; }\nEOF`, `echo '\${ rm store/claudeclaw.db; }'`, 'echo "${HOME}" ${PATH:-x} ${#x}',
+  "node -e 'const a = 1; console.log(`${ a }`)'",
+]
+const R6666_FS_REAL: Array<[string, 'leaks' | 'db', boolean]> = HAS_FUNSUB ? [
+  ['echo ${ rm -rf store; }', 'db', false], ['echo "${ rm -rf store; }"', 'db', false], ['cat <<EOF\n${ rm -rf store; }\nEOF', 'db', false],
+] : []
+
+describe('auth-store-gate: KISPROGI 6666 bash 5.3 function substitution', () => {
+  for (const c of R6666_FS_DENY) it(`refuses: ${c.slice(0, 100)}`, () => { expect(bash(c)).toBe('DENY') })
+  for (const c of R6666_FS_PASS) it(`passes: ${c.slice(0, 100)}`, () => { expect(bash(c)).toBe('pass') })
+  it.skipIf(!BWRAP)('the refused forms really hit the DB (in the sandbox, bash 5.3+)', () => {
+    for (const [cmd, effect, cc] of R6666_FS_REAL) realRun(cmd, effect, cc)
   })
 })
 
