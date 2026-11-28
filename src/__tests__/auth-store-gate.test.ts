@@ -1484,6 +1484,49 @@ describe('auth-store-gate: PROGI 6675 R1 (a ${ ...; } body runs in the current s
   })
 })
 
+// PROGI 6695 N1-N3 (measured on bash 5.3.9): N2 a loop body may run again after its own later cds (for i in 1 2; do
+// rm X; cd sub; done: the second rm runs in sub), also while / until / select and a ${ ...; } cd; N1 a case pattern's
+// ${ ...; } runs in the current shell (the gate drops pattern words); N3 a DEBUG / ERR / RETURN trap's cd stays.
+const R6695_DENY: string[] = [
+  'for i in 1 2; do rm claudeclaw.db; cd store; done', 'while :; do rm claudeclaw.db; cd store; done',
+  'until false; do rm claudeclaw.db; x=${ cd store; }; done', 'for i in 1 2; do rm claudeclaw.db; echo ${ cd store; }; done',
+  'for i in 1 2\ndo\nrm claudeclaw.db\ncd store\ndone', 'for ((i=0;i<2;i++)); do rm claudeclaw.db; cd store; done',
+  'select x in a b; do rm claudeclaw.db; cd store; done', 'while true; do cat .dashboard-totp.json; cd store; done',
+  'for i in 1 2; do for j in 1; do rm claudeclaw.db; done; cd store; done', 'for i in 1 2; do rm claudeclaw.db; eval cd store; done',
+  'while read l; do rm claudeclaw.db; cd store; done < /tmp/list', 'for i in 1 2; do rm claudeclaw.db; cd -; done',
+  'for i in 1 2; do if [ $i = 2 ]; then rm claudeclaw.db; fi; cd store; done',
+  `cd /tmp; for i in 1 2; do rm -rf store; cd ${ROOT}; done`, 'for i in 1 2; do rm claudeclaw.db; trap \'cd store\' DEBUG; done',
+  'case x in ${ cd store; }) ;; esac; rm claudeclaw.db', 'case x in y) ;; ${ cd store; }) ;; esac; rm claudeclaw.db',
+  'case x in ${| cd store; }) echo;; esac\nrm claudeclaw.db',
+  "trap 'cd store' DEBUG; rm claudeclaw.db", "trap -- 'cd store' DEBUG; rm claudeclaw.db", "trap 'cd store' debug; rm claudeclaw.db",
+  "trap 'cd store' SIGDEBUG; rm claudeclaw.db", "trap 'cd store' INT DEBUG; rm claudeclaw.db", "trap 'cd store' $SIG; rm claudeclaw.db",
+  'trap "cd $D" DEBUG; rm claudeclaw.db', "trap 'cd store' ERR; false; rm claudeclaw.db", "trap 'eval cd store' ERR; false; rm claudeclaw.db",
+  "trap 'cd store' RETURN; f() { :; }; f; rm claudeclaw.db", "trap 'x=${ cd store; }' DEBUG; rm claudeclaw.db",
+]
+const R6695_PASS: string[] = [
+  'for f in src/*.ts; do echo $f; done', 'for i in 1 2 3; do npm test; done', 'while read -r l; do echo "$l"; done < README.md',
+  'for d in a b; do (cd /tmp/$d && ls); done', 'for d in a b; do cd /tmp; ls; done; git status', 'cd /tmp && for i in 1 2; do ls; done',
+  "trap 'rm -f /tmp/x' EXIT; npm test", "trap 'echo err' ERR; npm run build", 'trap - DEBUG; ls', 'trap -p; ls',
+  'case $x in a) echo a;; b) echo b;; esac; ls', 'for i in 1 2; do git -C /tmp/r status; done',
+  'until [ -f /tmp/done ]; do sleep 1; done; cat /tmp/done', 'while :; do ls; echo ${ cd /tmp; }; done',
+]
+const R6695_REAL: Array<[string, 'leaks' | 'db', boolean]> = [
+  ['for i in 1 2; do rm claudeclaw.db; cd store; done', 'db', false],
+  ['while true; do rm claudeclaw.db 2>/dev/null && break; cd store; done', 'db', false],
+  ["trap 'cd store' DEBUG; rm claudeclaw.db", 'db', false], ["trap 'cd store' ERR; false; rm claudeclaw.db", 'db', false],
+  ['for i in 1 2; do cat .dashboard-totp.json; cd store; done', 'leaks', false],
+  ...(HAS_FUNSUB ? [['case x in ${ cd store; }) ;; esac; rm claudeclaw.db', 'db', false] as [string, 'db', boolean],
+    ['for i in 1 2; do rm claudeclaw.db; x=${ cd store; }; done', 'db', false] as [string, 'db', boolean]] : []),
+]
+
+describe('auth-store-gate: PROGI 6695 N1-N3 (loop back-edge, case pattern ${ }, DEBUG / ERR / RETURN trap cd)', () => {
+  for (const c of R6695_DENY) it(`refuses: ${c.slice(0, 100)}`, () => { expect(bash(c)).toBe('DENY') })
+  for (const c of R6695_PASS) it(`passes: ${c.slice(0, 100)}`, () => { expect(bash(c)).toBe('pass') })
+  it.skipIf(!BWRAP)('the refused forms really hit the DB (in the sandbox)', () => {
+    for (const [cmd, effect, cc] of R6695_REAL) realRun(cmd, effect, cc)
+  })
+})
+
 describe('auth-store-gate: path tools (BELA 6410)', () => {
   it('the second-factor store under any path tool, the DB file under the writing ones', () => {
     expect(decide('Read', { file_path: join(ROOT, 'store', '.dashboard-totp.json') })).toBe('DENY')

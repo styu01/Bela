@@ -2591,7 +2591,65 @@ def _funsub_new_places(body: str, cur, depth: int):
     return [p for p in _cwd_effect(body, cur, depth) if p not in cur]
 
 
-def _cwd_sets(pipes, ends, start, cmd: str, sub_text, bodies, depth: int, fx=None, hmeta=None):
+_LOOP_PREFIX = {"then", "do", "else", "elif", "if", "{", "!", "time"}
+
+
+def _loop_regions(pipes):
+    """PROGI 6695 N2: the pipelines of each for / while / until / select loop, from its head (with the condition part)
+    to its matching done: [(first, last)]. A loop without a done runs to the end. Reserved words count only in command
+    position (a member's first words)."""
+    out, stack = [], []
+    for idx, pl in enumerate(pipes):
+        if pl in ([[SUBSHELL_OPEN]], [[SUBSHELL_CLOSE]]):
+            continue
+        for member in pl:
+            words = [_unmark(str(t)) for t in member]
+            if words[:1] == ["done"]:
+                if stack:
+                    out.append((stack.pop(), idx))
+                words = words[1:]
+            for w in words:
+                if w in ("while", "until"):
+                    stack.append(idx)
+                    continue
+                if w in _LOOP_PREFIX:
+                    continue
+                if w in ("for", "select"):
+                    stack.append(idx)
+                break
+    out += [(s_, len(pipes) - 1) for s_ in stack]
+    return out
+
+
+def _trap_new_places(args, cur, depth: int):
+    """PROGI 6695 N3 (measured, bash 5.3.9: trap 'cd sub' DEBUG; pwd prints sub; the same for ERR): a DEBUG / ERR /
+    RETURN trap runs its text in the current shell before or after later commands, so its cd stays. The places it may
+    leave the shell in that are not among cur; a text not known here (a variable, a substitution) is an unknown place.
+    Signals given by a variable count as one of those. trap -p / -l and a reset (no text, "-") change nothing."""
+    words = [_unmark(a) for a in args]
+    k = 0
+    while k < len(words) and re.fullmatch(r"-[lpP]+", words[k]):
+        return []
+    if words[:1] == ["--"]:
+        words = words[1:]
+    if len(words) < 2:
+        return []
+    action, sigs = words[0], words[1:]
+
+    def hits(sig: str) -> bool:
+        u = sig.upper()
+        u = u[3:] if u.startswith("SIG") else u
+        return u in ("DEBUG", "ERR", "RETURN") or bool(re.search(r"[$`]|__SUBST\d+__", sig))
+
+    if action in ("", "-") or not any(hits(x) for x in sigs):
+        return []
+    if depth >= 4:
+        return [UNKNOWN_CWD]
+    out = [UNKNOWN_CWD] if re.search(r"[$`]|__SUBST\d+__", action) else []
+    return list(dict.fromkeys(out + [p for p in _cwd_effect(action, cur, depth) if p not in cur]))
+
+
+def _cwd_sets(pipes, ends, start, cmd: str, sub_text, bodies, depth: int, fx=None, hmeta=None, loops=True):
     """KISPROGI 6524 V2/P5: the cwd is a SET of places a command may run in. A cd adds its target and does not drop the
     old place (it may fail: a missing folder; it may sit in a branch, a function body, a background job or a case
     arm); only the commands joined to it by && run in the target alone (they run only if it succeeded), and only when
@@ -2603,12 +2661,37 @@ def _cwd_sets(pipes, ends, start, cmd: str, sub_text, bodies, depth: int, fx=Non
     hmeta: the heredocs' quoting) runs in the current shell, so its cd stays: fail-closed, once a command holds one
     that may leave elsewhere, that command and every later one on the line may run in the union of the places so far,
     the new ones and an unknown place (the cwd effect is not tracked word by word or through subshells there).
+    PROGI 6695 N1: a ${ ...; } that sits in no command (a case pattern: the gate drops pattern words) is put on the
+    whole line, from its start. N2: a loop body (with the condition part) may run again after its own later cds, so
+    every command in it may run where any of them leads: the places at the loop's start, every place reached in it and
+    an unknown place. N3: a DEBUG / ERR / RETURN trap's cd stays like a ${ ...; } one, from the next command on.
+    loops=False: an inner pass that only collects the places a loop body reaches (no regions, no line-wide funsubs).
     Returns (per pipeline: its candidate list or None for a subshell marker, every place ever reached)."""
     sets, every = [], dict.fromkeys(start)
     cur, base, stack, andor_ok = list(start), list(start), [], True
     overflow_risky = None
     sticky = []
-    for pl, end in zip(pipes, ends):
+    regions, active = (_loop_regions(pipes) if loops else []), []
+    if loops and fx:
+        present = {mk for pl in pipes for member in pl for t in member for mk in re.findall(r"__SUBST\d+__", str(t))}
+        for mk, body in fx.items():
+            if mk not in present:
+                new = _funsub_new_places(body, list(start), depth)
+                if new:
+                    sticky = list(dict.fromkeys(sticky + new + [UNKNOWN_CWD]))
+    for idx, (pl, end) in enumerate(zip(pipes, ends)):
+        for first, last in regions:
+            if first == idx:
+                _s, ev = _cwd_sets(pipes[first:last + 1], ends[first:last + 1], cur, cmd, sub_text, bodies, depth, fx,
+                                   hmeta, loops=False)
+                extra = [p for p in ev if p not in cur]
+                if extra:
+                    active.append((last, list(dict.fromkeys(extra + [UNKNOWN_CWD]))))
+        active = [(last, ex) for last, ex in active if last >= idx]
+        for _last, ex in active:
+            cur = list(dict.fromkeys(cur + ex))
+            base = list(dict.fromkeys(base + ex))
+            every.update(dict.fromkeys(ex))
         if pl == [[SUBSHELL_OPEN]]:
             stack.append((cur, base, andor_ok))
             base, andor_ok = cur, True
@@ -2661,6 +2744,11 @@ def _cwd_sets(pipes, ends, start, cmd: str, sub_text, bodies, depth: int, fx=Non
                         effect = list(dict.fromkeys(effect + [UNKNOWN_CWD]))
                     else:
                         effect = list(dict.fromkeys(effect + _cwd_effect(printed, cur, depth)))
+            elif head == "trap":
+                new = _trap_new_places(args, cur, depth)
+                if new:
+                    sticky = list(dict.fromkeys(sticky + new + [UNKNOWN_CWD]))
+                    every.update(dict.fromkeys(sticky))
             elif head in ("source", ".") and depth < 4:
                 effect = list(dict.fromkeys(cur + [UNKNOWN_CWD]))
                 texts = [h for h in herestr] + [bodies.get(m, "") for m in heredocs]
