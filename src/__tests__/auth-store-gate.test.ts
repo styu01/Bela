@@ -1359,6 +1359,37 @@ describe('auth-store-gate: KISPROGI 6666 B1 (compressor value letters per tool: 
   })
 })
 
+// KISPROGI 6666 B2 (review 6662, measured on bash 5): where bash accepts an assignment it reads NAME[ ... ] up to the
+// matching "]" as ONE word, through blanks, ; | & > newlines and nested brackets ("not a valid identifier", and the
+// command runs). The words here split there first, so the command word was "A[0" and the real command went unseen.
+const R6666_B2_DENY: string[] = [
+  'A[0 ]=1 rm store/claudeclaw.db', 'A[1 + 1]=x rm -rf store', 'A[ 0]+=2 rm -rf store', 'X=1 A[0 ]=1 rm -rf store',
+  'A[0;]=1 rm -rf store', 'A[0|x]=1 rm -rf store', 'A[0&]=1 rm -rf store', 'A[0\n]=1 rm -rf store', 'A[0>x]=1 rm -rf store',
+  'A[a[ ]]=1 rm -rf store', 'A[0 ]=1 B[1 ]+=2 rm -rf store', `A["x ]"]=1 rm -rf store`, 'A[$(echo 1 2) ]=1 rm -rf store',
+  'A[0 ]=1 env rm -rf store', 'cd store && A[0 ]=1 rm claudeclaw.db', 'A[0 ]=1 cd store; rm claudeclaw.db',
+  'A[0;]=1 cd store\nrm claudeclaw.db', `eval 'A[0;]=1 cd store'; rm claudeclaw.db`, `bash -c 'A[0 ]=1 rm -rf store'`,
+  'x=$(A[0 ]=1 rm -rf store)', 'if A[0 ]=1 rm -rf store; then :; fi', `A[0 ]=1 GIT_EDITOR='rm -rf store' git commit`,
+  // a NAME[ whose "]" never comes, next to a protected name: fail-closed (bash itself stops at a syntax error there)
+  'A[0 rm store/claudeclaw.db',
+]
+const R6666_B2_PASS: string[] = [
+  'arr[0]=1 echo hi', 'A[0]=1 B+=2 ls store', 'A[0 ]=1 echo hi', 'arr[i + 1]=x ls', `echo 'A[0 ]=1' store/claudeclaw.db`,
+  `python3 - <<'EOF'\nrows = [1]\ncfg["k"]="store/claudeclaw.db"\nx = rows[0 ]\nprint(x)\nEOF`,
+  `awk '{a[$1 " " $2]=1} END{for(k in a)print k}' /tmp/x`, `sqlite3 store/claudeclaw.db "select * from t where a[0 ]=1"`,
+]
+const R6666_B2_REAL: Array<[string, 'leaks' | 'db', boolean]> = [
+  ['A[0 ]=1 rm -rf store', 'db', false], ['A[1 + 1]=x rm -rf store', 'db', false], ['A[0;]=1 rm -rf store', 'db', false],
+  ['A[0|x]=1 rm -rf store', 'db', false], ['A[a[ ]]=1 rm -rf store', 'db', false], ['A[0 ]=1 cat store/.dashboard-totp.json', 'leaks', false],
+]
+
+describe('auth-store-gate: KISPROGI 6666 B2 (NAME[ ... ]= read as one word up to the matching bracket)', () => {
+  for (const c of R6666_B2_DENY) it(`refuses: ${c.slice(0, 100)}`, () => { expect(bash(c)).toBe('DENY') })
+  for (const c of R6666_B2_PASS) it(`passes: ${c.slice(0, 100)}`, () => { expect(bash(c)).toBe('pass') })
+  it.skipIf(!BWRAP)('the refused forms really hit the DB (in the sandbox)', () => {
+    for (const [cmd, effect, cc] of R6666_B2_REAL) realRun(cmd, effect, cc)
+  })
+})
+
 describe('auth-store-gate: path tools (BELA 6410)', () => {
   it('the second-factor store under any path tool, the DB file under the writing ones', () => {
     expect(decide('Read', { file_path: join(ROOT, 'store', '.dashboard-totp.json') })).toBe('DENY')

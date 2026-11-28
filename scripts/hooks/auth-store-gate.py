@@ -222,15 +222,19 @@ TMUX_SHELL_SUBCOMMANDS = {
 WRAPPERS = set(WRAPPER_SPECS)
 # PROGI 6660 X1 (measured: bash runs the command after A+=1, A[0]=1 and A[1]+=x, the last two even with "not a valid
 # identifier"): an appending and an indexed assignment are assignments too, not the command word
-_ASSIGN_RX = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\])?\+?=.*", re.S)
+# KISPROGI 6666 B2: the index may hold blanks, operators, "=" and nested brackets (A[a[ ]]=1, A[x=1]=2): bash reads
+# it up to the matching "]" (see _join_subscript_words)
+_ASSIGN_RX = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\[.*?\])?\+?=.*", re.S)
+_SPLIT_ASSIGN_RX = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)(\[.*?\])?(\+?)=(.*)", re.S)
 
 
 def _split_assign(w: str):
     """PROGI 6660 X1: (NAME, VALUE, appends) of an assignment word: NAME without its "+" and its "[index]"."""
-    name, _eq, val = w.partition("=")
-    appends = name.endswith("+")
-    name = re.sub(r"\[[^\]]*\]$", "", name[:-1] if appends else name)
-    return name, val, appends
+    m = _SPLIT_ASSIGN_RX.fullmatch(w)
+    if not m:
+        name, _eq, val = w.partition("=")
+        return name, val, False
+    return m.group(1), m.group(4), bool(m.group(3))
 
 
 _FUNC_ASSIGN_RX = re.compile(r"BASH_FUNC_[^=/\s]+(?:%%|\(\))=.*", re.S)
@@ -1763,6 +1767,81 @@ def _protect_quoted_ops(text: str):
     return "".join(out), ph
 
 
+_SUBSCRIPT_SPLIT_CHARS = " \t\r\n" + ";&|<>()"
+
+
+def _join_subscript_words(text: str):
+    """KISPROGI 6666 B2 (measured, bash 5: A[0 ]=1 echo RAN, A[1 + 1]=x ..., A[0;]=1 ..., A[0|x]=1 ..., A[0&]=1 ...,
+    A[0<newline>]=1 ..., A[0>x]=1 ... (no x made), A[a[ ]]=1 ...: each prints "not a valid identifier" and RUNS the
+    command). Where bash accepts an assignment, a word that starts NAME[ is read up to the matching "]" as one word,
+    through blanks, operators, newlines, quotes and nested brackets. The words here split there first, so the command
+    word became "A[0" (or a piece starting "]=1") and the real command went unseen.
+    Returns (text, unterminated): text with each such NAME[...]= / NAME[...]+= word joined (its separators
+    backslash-escaped, so the tokens give ONE assignment word), for a SECOND reading beside the plain one (bash joins
+    only in an assignment position, which is not known here: echo A[0 ; rm x ; ]=1 runs rm, so the plain reading
+    stays too and either refusing refuses). unterminated: a NAME[ at a word start whose "]" never comes (bash: a
+    syntax error at the end, nothing after it runs); the caller refuses it next to a protected name, fail-closed.
+    Text inside quotes and an index without a separator stay as they are."""
+    out, i, n, sq, dq, unterminated = [], 0, len(text), False, False, False
+    while i < n:
+        c = text[i]
+        if not sq and not dq and not unterminated and (i == 0 or text[i - 1] in " \t\r\n" + _OP_CHARS):
+            # after an unterminated one the caller refuses next to a protected name anyway, and scanning on from each
+            # later NAME[ to the end would be quadratic
+            m = _ASSIGN_INDEX_RX.match(text, i)
+            if m:
+                j, depth, q, span, joined = m.end(), 1, None, [], False
+                while j < n:
+                    ch = text[j]
+                    if q:
+                        if ch == "\\" and q == '"' and j + 1 < n:
+                            span.append(text[j:j + 2])
+                            j += 2
+                            continue
+                        if ch == q:
+                            q = None
+                        span.append(ch)
+                    elif ch == "\\" and j + 1 < n:
+                        span.append(text[j:j + 2])
+                        j += 2
+                        continue
+                    elif ch in "'\"":
+                        q = ch
+                        span.append(ch)
+                    elif ch == "[":
+                        depth += 1
+                        span.append(ch)
+                    elif ch == "]":
+                        depth -= 1
+                        if depth == 0:
+                            break
+                        span.append(ch)
+                    elif ch in _SUBSCRIPT_SPLIT_CHARS:
+                        span.append("\\" + ch)
+                        joined = True
+                    else:
+                        span.append(ch)
+                    j += 1
+                if j >= n:
+                    unterminated = True
+                elif text.startswith("=", j + 1) or text.startswith("+=", j + 1):
+                    if joined:
+                        out.append(text[i:m.end()] + "".join(span) + "]")
+                        i = j + 1
+                        continue
+        if c == "\\" and not sq and i + 1 < n:
+            out.append(text[i:i + 2])
+            i += 2
+            continue
+        if c == "'" and not dq:
+            sq = not sq
+        elif c == '"' and not sq:
+            dq = not dq
+        out.append(c)
+        i += 1
+    return "".join(out), unterminated
+
+
 _EXTGLOB_LEAD = "@+?*!"
 
 
@@ -2377,12 +2456,28 @@ def check_bash(cmd: str, cwd: str, depth: int = 0, best_effort: bool = False) ->
         pipes, ends = _pipelines(_tokens(text))
     except ValueError:
         pipes = ends = None
+    # KISPROGI 6666 B2: the second reading with each NAME[ ... ]= word joined as bash may read it
+    joined_text, unterminated = _join_subscript_words(text)
+    if unterminated and not best_effort and _unparsable_hits(cmd):
+        _deny("lezaratlan NAME[ ertekadas-index a vedett nevek mellett (a bash a ]-ig egy szonak olvassa; fail-closed)")
+    readings = [(pipes, ends)]
+    if joined_text != text:
+        try:
+            readings.append(_pipelines(_tokens(joined_text)))
+        except ValueError:
+            if not best_effort and _unparsable_hits(cmd):
+                _deny("nem elemezheto parancs a vedett nevekkel (fail-closed)")
     _HD_STACK.append((bodies, hmeta))
     try:
         if pipes is not None:
             sets, every = _cwd_sets(pipes, ends, [cwd], cmd, sub_text, bodies, depth)
         else:
             sets, every = [], {cwd: None}
+        checks = [(pipes, sets)]
+        for p_, e_ in readings[1:]:
+            s2_, ev2_ = _cwd_sets(p_, e_, [cwd], cmd, sub_text, bodies, depth)
+            every = {**every, **ev2_}
+            checks.append((p_, s2_))
         for s_ in subs:
             # a substitution is shell that runs, in any place the command may be by then (its data positions stay data)
             for c in every:
@@ -2403,22 +2498,23 @@ def check_bash(cmd: str, cwd: str, depth: int = 0, best_effort: bool = False) ->
             if not best_effort and _unparsable_hits(cmd):
                 _deny("nem elemezheto parancs a vedett nevekkel (fail-closed)")
             return
-        for pipeline, cands in zip(pipes, sets):
-            if cands is None:
-                continue
-            for c in cands:
-                mark = len(_ABBREVIATED)
-                _check_pipeline_at(pipeline, c, cands, depth, bodies, sub_text)
-                # KISPROGI 6651 R1: a long-option prefix was read as a known option; the program may have a real option
-                # of exactly that name (tar --checkpoint) that takes no value: check the flag reading too (the words
-                # dropped, so the word after them is an option or an operand again)
-                seen = set(_ABBREVIATED[mark:])
-                del _ABBREVIATED[mark:]
-                if seen:
-                    alt = [[t for t in cmd_ if _unmark(t) not in seen] for cmd_ in pipeline]
-                    if alt != pipeline:
-                        _check_pipeline_at(alt, c, cands, depth, bodies, sub_text)
-                        del _ABBREVIATED[mark:]
+        for pipes_, sets_ in checks:
+            for pipeline, cands in zip(pipes_, sets_):
+                if cands is None:
+                    continue
+                for c in cands:
+                    mark = len(_ABBREVIATED)
+                    _check_pipeline_at(pipeline, c, cands, depth, bodies, sub_text)
+                    # KISPROGI 6651 R1: a long-option prefix was read as a known option; the program may have a real
+                    # option of exactly that name (tar --checkpoint) that takes no value: check the flag reading too
+                    # (the words dropped, so the word after them is an option or an operand again)
+                    seen = set(_ABBREVIATED[mark:])
+                    del _ABBREVIATED[mark:]
+                    if seen:
+                        alt = [[t for t in cmd_ if _unmark(t) not in seen] for cmd_ in pipeline]
+                        if alt != pipeline:
+                            _check_pipeline_at(alt, c, cands, depth, bodies, sub_text)
+                            del _ABBREVIATED[mark:]
     finally:
         _HD_STACK.pop()
 
@@ -2531,9 +2627,17 @@ def _cwd_effect(text: str, start, depth: int):
         t, b, m = _strip_heredocs(text)
         t, subs = _strip_substitutions(_decode_dollar_quotes(t))
         pipes, ends = _pipelines(_tokens(t))
+        # KISPROGI 6666 B2: the joined NAME[ ... ]= reading may leave the cwd elsewhere (eval 'A[0;]=1 cd store')
+        jt, unterminated = _join_subscript_words(t)
+        if unterminated:
+            raise ValueError("unterminated NAME[")
+        readings = [(pipes, ends)] + ([_pipelines(_tokens(jt))] if jt != t else [])
     except ValueError:
         return list(dict.fromkeys(list(start) + [UNKNOWN_CWD]))
-    _sets, every = _cwd_sets(pipes, ends, list(start), text, {f"__SUBST{k}__": s_ for k, s_ in enumerate(subs)}, b, depth + 1)
+    every = {}
+    for p_, e_ in readings:
+        _sets, ev_ = _cwd_sets(p_, e_, list(start), text, {f"__SUBST{k}__": s_ for k, s_ in enumerate(subs)}, b, depth + 1)
+        every.update(ev_)
     return list(every)
 
 
