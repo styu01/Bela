@@ -1259,6 +1259,68 @@ describe('auth-store-gate: KISPROGI 6651 W1-W10 (config values alone, printf -v 
   })
 })
 
+// PROGI 6660 X1-X5 (review 6656): open in production too, measured in the sandbox. X1: an assignment word the gate did
+// not know (A+=1, A[0]=1, env a.b=1 ...) was read as the command word, so the real command was never checked.
+const R6660_X_DENY: string[] = [
+  // X1: bash's appending / indexed prefix assignments, env's and sudo's "=" words, += to a command-valued variable
+  'A+=1 rm -rf store', 'X=2 A+=1 rm -rf store', 'A[0]=1 rm -rf store', `A[1]+=x bash -c 'rm -rf store'`,
+  `A[k]=1 python3 -c "import shutil;shutil.rmtree('store')"`, `A+=1 git -c alias.x='!rm -rf store' x`,
+  'time A+=1 rm -rf store', '! A+=1 rm -rf store', 'if A+=1 rm -rf store; then :; fi',
+  'env A+=1 rm -rf store', `env 'A[0]=1' rm -rf store`, `env 'a b=1' rm -rf store`, 'env a.b=1 rm -rf store',
+  'env A-B=1 rm -rf store', 'env =1 rm -rf store', 'env -- a.b=1 rm -rf store', 'env -i -- -x=1 rm -rf store',
+  `env -u FOO a.b=1 bash -c 'rm -rf store'`, 'sudo a.b=1 rm -rf store', 'sudo A+=1 rm -rf store', 'nice env a.b=1 rm -rf store',
+  `GIT_EDITOR+='rm -rf store' git commit`, `GIT_EDITOR+='x'; export GIT_EDITOR; git commit`,
+  `export GIT_EDITOR+='rm -rf store'; git commit`, `declare -x PAGER+=' ; rm -rf store'; git log`,
+  `PS4+='$(rm -rf store)' bash -x -c true`, 'GIT_CONFIG_VALUE_0+=x git x',
+  // X2: gawk extensions and libraries with a protected input (inplace::begin / end, rwarray's writea, any -i)
+  `gawk -l inplace 'BEGINFILE{inplace::begin(FILENAME,"")} ENDFILE{inplace::end(FILENAME,"")}' store/claudeclaw.db`,
+  `gawk -linplace '{}' store/claudeclaw.db`, `gawk --load=inplace '{}' store/claudeclaw.db`, `gawk --load inplace '{}' store/claudeclaw.db`,
+  `gawk --lo=inplace '{}' store/claudeclaw.db`, `gawk -W load=inplace '{}' store/claudeclaw.db`,
+  `gawk '@load "inplace"; BEGINFILE{inplace::begin(FILENAME,"")} ENDFILE{inplace::end(FILENAME,"")}' store/claudeclaw.db`,
+  `gawk '@load "rwarray"; {a[1]=1} END{writea(FILENAME,a)}' store/claudeclaw.db`, `gawk -i mylib '{}' store/claudeclaw.db`,
+  `gawk -e '@include "x"' -e '{}' store/claudeclaw.db`,
+  // X3: a short cluster ends at the option with a value; --suffix abbreviated
+  'gunzip -fS .x store/claudeclaw.db.x', 'gunzip -fS.x store/claudeclaw.db.x', 'gunzip -f --suf .x store/claudeclaw.db.x',
+  'gunzip -f --suff=.x store/claudeclaw.db.x', 'gunzip -fSc store/claudeclaw.dbc', 'gzip -dfS .x store/claudeclaw.db.x',
+  'xz -dfS .x store/claudeclaw.db.x', 'zstd -dfo store/claudeclaw.db /tmp/a.zst',
+  // X4: the keyed exception only for git itself
+  `GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=user.name GIT_CONFIG_VALUE_0='!rm -rf store' bash -c 'GIT_CONFIG_KEY_0=alias.x git x'`,
+  `GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=user.name GIT_CONFIG_VALUE_0='!rm -rf store' sh -c 'export GIT_CONFIG_KEY_0=alias.x; git x'`,
+  `GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=user.name GIT_CONFIG_VALUE_0='!rm -rf store' make`,
+  // X5: npm, a word after an option is both its value and the subcommand (measured on npm 10: these run the -c text)
+  `npm --scope exec exec -c 'rm -rf store'`, `npm --scope x x -c 'rm -rf store'`, `npm --scope exe exe -c 'rm -rf store'`,
+  'npm --scope x x rm -rf store', `npm --foo x --bar exec exec -c 'rm -rf store'`, `npm --scope exec exec --call='rm -rf store'`,
+  `pnpm --filter exec exec -c 'rm -rf store'`,
+]
+const R6660_X_PASS: string[] = [
+  'A=1 B=2 ls', 'FOO+=bar ls', 'PATH+=:/tmp/bin ls', 'arr[0]=x', 'arr+=(x y)', 'env FOO=1 BAR=2 node -v',
+  `env -i PATH=/usr/bin HOME=/tmp bash -c 'echo hi'`, 'env -- FOO=1 ls', 'export PATH+=:/tmp/bin', `printf -v 'arr[0]' '%s' x`,
+  `GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=user.name GIT_CONFIG_VALUE_0='rm -rf store' git commit -m x`,
+  'GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.pager GIT_CONFIG_VALUE_0=cat git log',
+  `gawk -i inplace '{gsub(/a/,"b")}1' /tmp/a.txt`, `gawk -l filefuncs 'BEGIN{stat("/tmp",s); print s["type"]}'`,
+  `gawk '@include "join"; {print}' /tmp/a.txt`, 'gunzip -fS .x /tmp/a.x', 'gzip -kS .bak /tmp/x', 'xz -T0 -k /tmp/x',
+  'zstd -T0 -o /tmp/x.zst /tmp/x', 'zstd -dfo /tmp/y /tmp/a.zst', 'gunzip -c store/claudeclaw.db.gz',
+  'npm --scope x exec tsc', 'npm --scope @foo exec tsc', 'npm --prefix web exec -- tsc --noEmit', 'pnpm --filter web exec tsc',
+]
+const R6660_X_REAL: Array<[string, 'leaks' | 'db', boolean]> = [
+  ['A+=1 rm -rf store', 'db', false], ['A[0]=1 rm -rf store', 'db', false], ['time A+=1 rm -rf store', 'db', false],
+  ['env a.b=1 rm -rf store', 'db', false], ['env -- a.b=1 rm -rf store', 'db', false], ['A+=1 cat store/.dashboard-totp.json', 'leaks', false],
+  // unset first: += appends to an inherited GIT_EDITOR (the Claude Code Bash tool sets one)
+  [`unset GIT_EDITOR; git init -q; GIT_EDITOR+='rm -rf store' git -c user.name=a -c user.email=b commit --allow-empty`, 'db', false],
+  [`git init -q; GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=user.name GIT_CONFIG_VALUE_0='!rm -rf store' bash -c 'GIT_CONFIG_KEY_0=alias.x git x'`, 'db', false],
+  ['echo EVIL | gzip > n.gz && mv n.gz store/claudeclaw.db.x && gunzip -fS .x store/claudeclaw.db.x', 'db', false],
+  ...(HAS('gawk') ? [[`gawk -l inplace 'BEGINFILE{inplace::begin(FILENAME,"")} ENDFILE{inplace::end(FILENAME,"")}' store/claudeclaw.db`, 'db', false] as [string, 'db', boolean],
+    [`gawk '@load "rwarray"; {a[1]=1} END{writea(FILENAME,a)}' store/claudeclaw.db`, 'db', false] as [string, 'db', boolean]] : []),
+]
+
+describe('auth-store-gate: PROGI 6660 X1-X5 (assignment words, gawk extensions, compressor option clusters, the keyed git config only for git, npm readings)', () => {
+  for (const c of R6660_X_DENY) it(`refuses: ${c.slice(0, 100)}`, () => { expect(bash(c)).toBe('DENY') })
+  for (const c of R6660_X_PASS) it(`passes: ${c.slice(0, 100)}`, () => { expect(bash(c)).toBe('pass') })
+  it.skipIf(!BWRAP)('the refused forms really hit the DB (in the sandbox)', () => {
+    for (const [cmd, effect, cc] of R6660_X_REAL) realRun(cmd, effect, cc)
+  })
+})
+
 describe('auth-store-gate: path tools (BELA 6410)', () => {
   it('the second-factor store under any path tool, the DB file under the writing ones', () => {
     expect(decide('Read', { file_path: join(ROOT, 'store', '.dashboard-totp.json') })).toBe('DENY')

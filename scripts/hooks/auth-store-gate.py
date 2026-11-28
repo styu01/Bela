@@ -220,7 +220,19 @@ TMUX_SHELL_SUBCOMMANDS = {
     "if-shell": "t", "if": "t",
 }
 WRAPPERS = set(WRAPPER_SPECS)
-_ASSIGN_RX = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*", re.S)
+# PROGI 6660 X1 (measured: bash runs the command after A+=1, A[0]=1 and A[1]+=x, the last two even with "not a valid
+# identifier"): an appending and an indexed assignment are assignments too, not the command word
+_ASSIGN_RX = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\])?\+?=.*", re.S)
+
+
+def _split_assign(w: str):
+    """PROGI 6660 X1: (NAME, VALUE, appends) of an assignment word: NAME without its "+" and its "[index]"."""
+    name, _eq, val = w.partition("=")
+    appends = name.endswith("+")
+    name = re.sub(r"\[[^\]]*\]$", "", name[:-1] if appends else name)
+    return name, val, appends
+
+
 _FUNC_ASSIGN_RX = re.compile(r"BASH_FUNC_[^=/\s]+(?:%%|\(\))=.*", re.S)
 
 
@@ -259,14 +271,20 @@ def _unwrap(words):
     """Walk the assignments and wrappers before a command word (WRAPPER_SPECS). Returns a dict: idx (the command
     word's index, len(words) when there is none), chdirs (each folder value a wrapper moves the command to, None for a
     place not known here), splits (env -S strings), shells (flock -c texts), assigns ([(NAME, VALUE)] before the
-    command, the env wrapper's too), wrappers (their names)."""
-    out = {"chdirs": [], "splits": [], "shells": [], "assigns": [], "wrappers": [], "writes": []}
+    command, the env wrapper's too), wrappers (their names), appends (the names a NAME+=VALUE word appends to)."""
+    out = {"chdirs": [], "splits": [], "shells": [], "assigns": [], "wrappers": [], "writes": [], "appends": []}
     i = 0
     while i < len(words):
         w = _unmark(words[i])
         if _ASSIGN_RX.fullmatch(w) or ("env" in out["wrappers"] and _FUNC_ASSIGN_RX.fullmatch(w)):
             # KISPROGI 6651 W3: env also passes BASH_FUNC_f%%=() { ... } (bash imports it as function f)
-            out["assigns"].append(tuple(w.split("=", 1)))
+            if _FUNC_ASSIGN_RX.fullmatch(w):
+                out["assigns"].append(tuple(w.split("=", 1)))
+            else:
+                name_, val_, app_ = _split_assign(w)
+                out["assigns"].append((name_, val_))
+                if app_:
+                    out["appends"].append(name_)
             i += 1
             continue
         if os.path.basename(w) == "tmux":
@@ -280,7 +298,10 @@ def _unwrap(words):
             # npx, also after global options (npm --prefix x exec, pnpm -C x exec, npm --yes exec)
             # KISPROGI 6651 W9: an option not known here may take a value too (npm --scope x exec, --node-options x):
             # a word right after an option is either its value or the subcommand; npm also takes "exe" (measured)
-            j0, after_opt = i + 1, False
+            # PROGI 6660 X5 (measured, npm 10.9.8: npm --scope exec exec -c '...' and npm --scope x x -c '...' run the
+            # -c text): every such word is both readings, the value (scanning on) and the subcommand. The first
+            # subcommand reading is the command here; each later one is checked as "npx <the rest>".
+            j0, after_opt, cands_ = i + 1, False, []
             subs_ = ("exec", "x", "dlx") + (("exe",) if os.path.basename(w) == "npm" else ())
             while j0 < len(words):
                 o0 = _unmark(words[j0])
@@ -294,17 +315,19 @@ def _unwrap(words):
                         j0 += 1
                         after_opt = "=" not in o0
                     continue
-                if o0 in subs_ and after_opt:
-                    # "x" right after an option may be its value (npm --scope x exec ...): the R1 second reading
-                    # drops it, so the later subcommand is found there
-                    _ABBREVIATED.append(o0)
-                if o0 in subs_ or not after_opt:
+                if o0 in subs_:
+                    cands_.append(j0)
+                    if not after_opt:
+                        break
+                elif not after_opt:
                     break
                 j0 += 1
                 after_opt = False
-            if j0 < len(words) and _unmark(words[j0]) in subs_:
+            for alt_ in cands_[1:]:
+                out["shells"].append(shlex.join(["npx"] + [_unmark(x) for x in words[alt_ + 1:]]))
+            if cands_:
                 spec = WRAPPER_SPECS["npx"]
-                i = j0  # the subcommand; the name itself is passed below (i += 1 there)
+                i = cands_[0]  # the subcommand; the name itself is passed below (i += 1 there)
         if spec is None:
             break
         out["wrappers"].append(os.path.basename(w))
@@ -345,7 +368,9 @@ def _unwrap(words):
             if o == "--":
                 i += 1
                 break
-            if spec.get("assigns") and _ASSIGN_RX.fullmatch(o):
+            if spec.get("assigns") and "=" in o and not o.startswith("-"):
+                # PROGI 6660 X1 (measured): env sets ANY word with a "=" (a.b=1, 'a b=1', A[0]=1, =1) and runs the
+                # next word; sudo takes VAR=value the same way
                 out["assigns"].append(tuple(o.split("=", 1)))
                 i += 1
                 continue
@@ -404,6 +429,11 @@ def _unwrap(words):
                 i += 1
                 continue
             break
+        if spec.get("assigns"):
+            # PROGI 6660 X1: after "--" (env -- a.b=1 cmd) and after the options the "=" words are still assignments
+            while i < len(words) and "=" in _unmark(words[i]):
+                out["assigns"].append(tuple(_unmark(words[i]).split("=", 1)))
+                i += 1
         if spec.get("home") and not moved:
             out["chdirs"].append(None)
         if spec.get("no_command"):
@@ -2610,9 +2640,9 @@ def _read_targets(head: str, args):
                     val = _printf_output(rest[0], rest[1:]) if rest else ""
                 except Exception:
                     val = None
-                return [(words[k + 1], val)]
+                return [(re.sub(r"\[[^\]]*\]$", "", words[k + 1]), val)]  # PROGI 6660 X1: NAME[i] is NAME
             if words[k].startswith("-v") and len(words[k]) > 2:
-                return [(words[k][2:], None)]
+                return [(re.sub(r"\[[^\]]*\]$", "", words[k][2:]), None)]
             k += 1
         return []
     if head == "read":
@@ -2634,7 +2664,7 @@ def _read_targets(head: str, args):
                 continue
             names.append(w)
             k += 1
-        return [(n, None) for n in names if n]
+        return [(re.sub(r"\[[^\]]*\]$", "", n), None) for n in names if n]
     return []
 
 
@@ -2649,9 +2679,20 @@ def _env_command_checks(toks, head: str, args, cwd: str, depth: int, herestr=(),
     it is refused for such a name); W3 the prompt strings (PS4 under bash -x: its $(...) runs), an exported function
     (env 'BASH_FUNC_f%%=() { ... }' bash), BASH_ENV / ENV fed by <(...) (the substitution's output is the script),
     TAR_OPTIONS (tar's options from the environment), RSYNC_RSH / SUDO_EDITOR / FCEDIT / PROMPT_COMMAND (in the list)."""
-    pairs = list(_unwrap([t for t in toks if t not in REDIRS])["assigns"])
+    u_ = _unwrap([t for t in toks if t not in REDIRS])
+    pairs, appends = list(u_["assigns"]), list(u_["appends"])
     if head in ("export", "declare", "typeset", "local", "readonly"):
-        pairs += [tuple(_unmark(a).split("=", 1)) for a in args if _ASSIGN_RX.fullmatch(_unmark(a))]
+        for a in args:
+            if _ASSIGN_RX.fullmatch(_unmark(a)):
+                name_, val_, app_ = _split_assign(_unmark(a))
+                pairs.append((name_, val_))
+                if app_:
+                    appends.append(name_)
+    for n in appends:
+        # PROGI 6660 X1 (measured: GIT_EDITOR+='rm -rf store' git commit): the value is the earlier one (not seen
+        # here) with this text after it
+        if _runs_as_shell(n):
+            _deny(f"hozzafuzes (+=) egy parancskent futo valtozohoz ({n}): a korabbi erteke itt nem lathato")
     if head in ("printf", "read"):
         here = list(herestr) + list(here_bodies)
         for n, v in _read_targets(head, args):
@@ -2667,7 +2708,10 @@ def _env_command_checks(toks, head: str, args, cwd: str, depth: int, herestr=(),
     texts = [v for n, v in pairs if n in _ENV_COMMAND_VARS and v]
     # W1: a config value alone (an alias needs "!", a command key runs it as is). Only a prefix assignment for this one
     # command that also names its key here is judged with that key (below); a value for later commands may be re-keyed.
-    keyed = dict(pairs) if not later else {}
+    # PROGI 6660 X4 (measured: ... GIT_CONFIG_VALUE_0='!rm -rf store' bash -c 'GIT_CONFIG_KEY_0=alias.x git x'): only
+    # git itself reads the key from this very assignment; any other program (a shell, make, an interpreter) may set
+    # another key before it runs git
+    keyed = dict(pairs) if not later and head == "git" else {}
     texts += [v[1:] if v.startswith("!") else v for n, v in pairs
               if re.fullmatch(r"GIT_CONFIG_VALUE_\d+", n) and v and n.replace("VALUE", "KEY") not in keyed]
     # the keyed ones by their key, whether or not GIT_CONFIG_COUNT is set here (an earlier export may have set it)
@@ -3026,6 +3070,9 @@ def _check_pipeline(pipeline, cwd: str, depth: int, bodies, sub_text) -> None:
             # give the program; V8: -i inplace rewrites every input file
             # KISPROGI 6651 W4: -W NAME[=VALUE] is --NAME[=VALUE] (gawk's "W;" getopt), every -e / --source adds to the
             # program, @include "inplace" in the program and an inplace(.awk) path load the in-place rewrite too
+            # PROGI 6660 X2 (measured: gawk -l inplace / --load=inplace / @load "inplace" with inplace::begin / end
+            # truncate the input): an extension (-l / --load / @load) or a library (-i / --include / @include) is code
+            # not seen here, so with a protected input it is refused like -f
             words_ = [_unmark(x) for x in args]
             progs, files, k, inplace, from_file = [], [], 0, False, False
             awk_long = AWK_LONG_VALUE
@@ -3049,7 +3096,7 @@ def _check_pipeline(pipeline, cwd: str, depth: int, bodies, sub_text) -> None:
                             lval = words_[k + 1] if k + 1 < len(words_) else ""
                         if lname == "--source":
                             progs.append(lval)
-                        if lname in ("--file", "--exec"):
+                        if lname in ("--file", "--exec", "--load", "--include"):
                             from_file = True
                         if lname == "--include" and _inplace_name(lval):
                             inplace = True
@@ -3060,7 +3107,7 @@ def _check_pipeline(pipeline, cwd: str, depth: int, bodies, sub_text) -> None:
                 if a in ("-v", "-F", "-f", "-i", "-l", "-e", "-E") and k + 1 < len(words_):
                     if a == "-e":
                         progs.append(words_[k + 1])
-                    if a in ("-f", "-E"):
+                    if a in ("-f", "-E", "-l", "-i"):
                         from_file = True
                     if a == "-i" and _inplace_name(words_[k + 1]):
                         inplace = True
@@ -3068,7 +3115,7 @@ def _check_pipeline(pipeline, cwd: str, depth: int, bodies, sub_text) -> None:
                     continue
                 if re.fullmatch(r"-[vFfileE].+", a):
                     inplace = inplace or (a[:2] == "-i" and _inplace_name(a[2:]))
-                    from_file = from_file or a[:2] in ("-f", "-E")
+                    from_file = from_file or a[:2] in ("-f", "-E", "-l", "-i")
                     if a[:2] == "-e":
                         progs.append(a[2:])
                     k += 1
@@ -3086,6 +3133,8 @@ def _check_pipeline(pipeline, cwd: str, depth: int, bodies, sub_text) -> None:
             # KISPROGI 6651 W4/W5: @include "inplace" in the text; system() runs a command line (system("rm " FILENAME))
             if re.search(r'@include\s+"(?:[^"]*/)?inplace(?:\.awk)?"', prog):
                 inplace = True
+            if re.search(r"@(?:load|include)\b", prog):
+                from_file = True  # PROGI 6660 X2: @load "inplace" (inplace::begin / end), any extension or library
             if prot_files and (inplace or (progs and re.search(r"[>|]|\bsystem\s*\(", _mask_literals(prog))) or from_file):
                 _deny("awk iras (print >, -i inplace) mikozben a dashboard adatbazisa vagy a masodik faktor tara a bemenete")
         if head and re.fullmatch(r"perl\d*[\d.]*", head) and any(
@@ -3152,8 +3201,43 @@ def _check_pipeline(pipeline, cwd: str, depth: int, bodies, sub_text) -> None:
             # KISPROGI 6632 V8: they replace each input file with the compressed one (zstd only with --rm; none with
             # -k / --keep / -c / --stdout / -t / -l)
             flags = [_unmark(a) for a in args if _unmark(a).startswith("-")]
-            keep = any(f in ("-k", "--keep", "-c", "--stdout", "--to-stdout", "-t", "--test", "-l", "--list") or
-                       (re.fullmatch(r"-[A-Za-z0-9]+", f) and set(f[1:]) & set("kctl")) for f in flags)
+            # PROGI 6660 X3 (measured: gunzip -fS .x / -fS.x / -f --suf .x store/<db>.x replace the DB): a short
+            # cluster ends at a letter with a value (-S SUF, -o OUT, -b / -p / -T / -M / -F / -C / -D N), the rest
+            # of the word (or the next word) is that value, so "-fSc" is -f with the suffix "c", not -c
+            cw_ = [_unmark(a) for a in args]
+            letters, sufs, o_vals, longs = set(), [], [], set()
+            k_ = 0
+            while k_ < len(cw_):
+                a_ = cw_[k_]
+                if a_ == "--":
+                    break
+                if a_.startswith("--") and len(a_) > 2:
+                    ln_, leq_, lv_ = a_.partition("=")
+                    if len(ln_) >= 4 and "--suffix".startswith(ln_):
+                        if not leq_:
+                            k_ += 1
+                            lv_ = cw_[k_] if k_ < len(cw_) else ""
+                        sufs.append(lv_)
+                    else:
+                        longs.add(ln_)
+                elif a_.startswith("-") and len(a_) > 1:
+                    for j_ in range(1, len(a_)):
+                        if a_[j_] in "SobpTMFCD":
+                            v_ = a_[j_ + 1:]
+                            if not v_:
+                                k_ += 1
+                                v_ = cw_[k_] if k_ < len(cw_) else ""
+                            if a_[j_] == "S":
+                                sufs.append(v_)
+                            elif a_[j_] == "o":
+                                o_vals.append(v_)
+                            break
+                        letters.add(a_[j_])
+                k_ += 1
+
+            def _long_in(*names) -> bool:
+                return any(len(x) >= 4 and n.startswith(x) for x in longs for n in names)
+            keep = bool(letters & set("kctl")) or _long_in("--keep", "--stdout", "--to-stdout", "--test", "--list")
             if head in _KEEPING_UNLESS_RM and "--rm" not in flags:
                 keep = True
             if not keep:
@@ -3162,21 +3246,15 @@ def _check_pipeline(pipeline, cwd: str, depth: int, bodies, sub_text) -> None:
                         _deny(f"{head} a dashboard adatbazisan vagy a store mappan (a forrasfajlt torli)")
             # the output: decompressing writes the name without its suffix (store/claudeclaw.db.gz -> the DB; measured:
             # gunzip -f replaces an existing file, -k keeps the input but still writes), zstd / lz4 -o FILE, lz4 IN OUT
-            to_stdout = any(f in ("-c", "--stdout", "--to-stdout", "-t", "--test", "-l", "--list") or
-                            (re.fullmatch(r"-[A-Za-z0-9]+", f) and set(f[1:]) & set("ctl")) for f in flags)
-            cw_ = [_unmark(a) for a in args]
+            to_stdout = bool(letters & set("ctl")) or _long_in("--stdout", "--to-stdout", "--test", "--list")
             # KISPROGI 6651 W6: -S / --suffix SUF (gzip, xz family): decompressing strips that suffix too (measured:
-            # gunzip -f -S .x store/<db>.x replaces the DB)
-            sufs = [cw_[k + 1] for k in range(len(cw_) - 1) if cw_[k] in ("-S", "--suffix")]
-            sufs += [a[2:] for a in cw_ if a.startswith("-S") and len(a) > 2]
-            sufs += [a.split("=", 1)[1] for a in cw_ if a.startswith("--suf") and "=" in a]
+            # gunzip -f -S .x store/<db>.x replaces the DB); PROGI 6660 X3: parsed above
             outs = [] if to_stdout else [o_ for o_ in (re.sub(r"\.(?:gz|z|Z|bz2|xz|lzma|zst|lz|lz4)$", "", d)
                                                          for d in pos_args) if o_ not in pos_args]
             if not to_stdout:
                 outs += [d[:-len(x)] for d in pos_args for x in sufs if x and d.endswith(x) and len(d) > len(x)]
             if head in _KEEPING_UNLESS_RM:
-                outs += [cw_[k + 1] for k in range(len(cw_) - 1) if cw_[k] == "-o"]
-                outs += [a[2:] for a in cw_ if a.startswith("-o") and len(a) > 2]
+                outs += o_vals
             if head in ("lz4", "unlz4") and len(pos_args) == 2 and not any(f in ("-m", "--multiple") for f in flags):
                 outs.append(pos_args[1])
             for o_ in outs:
