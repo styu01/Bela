@@ -14,7 +14,7 @@ import { sweepExpiredDeviceKeys } from './web/auth-device-keys.js'
 import { isBlockedCrossOriginWrite, originMatchesServedHost } from './web/csrf-origin.js'
 import { json } from './web/http-helpers.js'
 import { detectLanIp } from './web/network-info.js'
-import { AGENTS_BASE_DIR, listAgentNames } from './web/agent-config.js'
+import { AGENTS_BASE_DIR, listAgentNames, FollowerConfigError } from './web/agent-config.js'
 import { ensureAgentHooks, ensureAgentStalenessHook, ensureEgressGate, ensureGovernanceGateCommands, ensureQuarantineReader, watchEgressAllowlistForReaderRender, ensureDefaultScheduledTasks, agentSettingsPath, ensureAutonomySection, ensureSkillsPathTrapSection } from './web/agent-scaffold.js'
 import { shouldRegisterHooks, shouldRunBackgroundServices, ALLOW_SECOND_INSTANCE_SERVICES_KEY, pruneStaleHooksFromSettingsFile } from './web/hook-registration-guard.js'
 import { startGateSelfTest, reportPruneKept } from './web/gate-self-test.js'
@@ -243,6 +243,13 @@ export function startWebServer(port = 3420): http.Server {
       res.writeHead(404)
       res.end('Not found')
     } catch (err) {
+      // BELA 6891: a config write that reached a follower (an agent that
+      // follows another agent's config) is a refusal with a reason, not a
+      // server fault. Every such writer throws before touching the file.
+      if (err instanceof FollowerConfigError) {
+        json(res, { error: err.message, followsConfigOf: err.leader }, 409)
+        return
+      }
       logger.error({ err }, 'Web szerver hiba')
       json(res, { error: 'Szerver hiba' }, 500)
     }

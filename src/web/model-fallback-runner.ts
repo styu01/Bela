@@ -10,6 +10,7 @@ import {
   readAgentRemoteHost,
   readAgentModel,
   writeAgentModel,
+  readAgentFollowTarget,
   resolveModelId,
   DEFAULT_MODEL,
 } from './agent-config.js'
@@ -36,6 +37,9 @@ import { detectsUsageLimit, decideModelAction } from '../model-fallback.js'
 
 const INITIAL_DELAY_MS = 50_000
 const INTERVAL_MS = 60_000
+
+// Followers already told (once per episode) that the fallback leaves them alone.
+const followerSkipLogged = new Set<string>()
 
 // agent name -> when we last downgraded it (ms). Absent => currently on primary.
 // In-memory: a dashboard restart loses this, so a downgraded agent would not be
@@ -163,7 +167,21 @@ async function checkAgent(name: string, nowMs: number, revertAfterMs: number, ch
     now: nowMs,
     revertAfterMs,
   })
-  if (action.kind === 'none') return
+  if (action.kind === 'none') { followerSkipLogged.delete(name); return }
+
+  // BELA 6891: a follower's model is its leader's (agent-config.ts
+  // followConfigOf). writeAgentModel refuses a follower, and swapping the
+  // LEADER's model here would change an agent that did not hit the limit.
+  // The plan limit is account-wide, so the leader's own fallback (if it runs)
+  // covers it; the follower is left alone. Logged once per episode, not every tick.
+  const leader = name === MAIN_AGENT_ID ? null : readAgentFollowTarget(name)
+  if (leader) {
+    if (!followerSkipLogged.has(name)) {
+      followerSkipLogged.add(name)
+      logger.info({ name, leader, action: action.kind }, 'model-fallback: agent follows another agent\'s config, not swapping its model')
+    }
+    return
+  }
 
   // Downgrade may run on a limit-paused pane (which reads idle); revert must not
   // cut a live turn. Both go through restart, so require idle for both.

@@ -500,7 +500,21 @@ for AGENT_DIR in "$INSTALL_DIR/agents"/*/; do
 
   CHAN_DIR="$AGENT_DIR/.claude/channels/$AGENT_PROVIDER"
   BOT_TOKEN=$(grep "$TOKEN_VAR" "$CHAN_DIR/.env" 2>/dev/null | cut -d= -f2- | head -1)
-  MODEL=$(python3 -c "import json; d=json.load(open('$AGENT_DIR/agent-config.json')); print(d.get('model','claude-haiku-4-5-20251001'))" 2>/dev/null || echo "claude-haiku-4-5-20251001")
+  # BELA 6891: an agent that follows another agent's config (followConfigOf)
+  # takes the leader's model, as the dashboard launcher does. rc 3 = the follow
+  # link is broken: the dashboard refuses this agent too, so do not launch it on
+  # a model nobody chose. Any other failure (including a missing helper) keeps
+  # the old one-line read.
+  MODEL="$(python3 "$INSTALL_DIR/scripts/agent-launch-model.py" "$AGENT_DIR" 2>>"$LOG")"
+  _model_rc=$?
+  if [ "$_model_rc" -eq 3 ]; then
+    echo "$(timestamp) [watchdog] $AGENT_ID: not started: its config follow link is broken (reason above)" >> "$LOG"
+    continue
+  fi
+  if [ "$_model_rc" -ne 0 ]; then
+    MODEL=$(python3 -c "import json; d=json.load(open('$AGENT_DIR/agent-config.json')); print(d.get('model','claude-haiku-4-5-20251001'))" 2>/dev/null || echo "claude-haiku-4-5-20251001")
+  fi
+  [ -n "$MODEL" ] || MODEL="claude-haiku-4-5-20251001"
 
   if [ -z "$BOT_TOKEN" ]; then
     echo "$(timestamp) [watchdog] $AGENT_ID: no $AGENT_PROVIDER bot token, skipping" >> "$LOG"

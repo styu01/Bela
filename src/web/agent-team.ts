@@ -9,7 +9,7 @@
 import { join } from 'node:path'
 import { MAIN_AGENT_ID } from '../config.js'
 import { atomicWriteFileSync } from './atomic-write.js'
-import { agentDir, readFileOr, listAgentNames, readAgentSecurityProfile } from './agent-config.js'
+import { agentDir, readFileOr, listAgentNames, readAgentSecurityProfile, resolveAgentConfig, readAgentFollowTarget, assertNotFollower } from './agent-config.js'
 
 export interface TeamConfig {
   role: 'leader' | 'member'
@@ -32,16 +32,25 @@ export const DEFAULT_TEAM: TeamConfig = {
 }
 
 export function readAgentTeam(name: string): TeamConfig {
-  const configPath = join(agentDir(name), 'agent-config.json')
   try {
-    const config = JSON.parse(readFileOr(configPath, '{}'))
-    const raw = config.team
+    // A follower reads its leader's team (resolveAgentConfig, BELA 6891).
+    const resolved = resolveAgentConfig(name)
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const raw = resolved.config.team as any
     if (raw && typeof raw === 'object') {
       const role = raw.role === 'leader' ? 'leader' : 'member'
-      const reportsTo = typeof raw.reportsTo === 'string' && raw.reportsTo.trim() ? raw.reportsTo.trim() : null
-      const delegatesTo = Array.isArray(raw.delegatesTo) ? raw.delegatesTo.filter((x: unknown) => typeof x === 'string') : []
+      let reportsTo = typeof raw.reportsTo === 'string' && raw.reportsTo.trim() ? raw.reportsTo.trim() : null
+      let delegatesTo = Array.isArray(raw.delegatesTo) ? raw.delegatesTo.filter((x: unknown) => typeof x === 'string') : []
       const autoDelegation = !!raw.autoDelegation
-      const trustFrom = Array.isArray(raw.trustFrom) ? raw.trustFrom.filter((x: unknown) => typeof x === 'string') : []
+      let trustFrom = Array.isArray(raw.trustFrom) ? raw.trustFrom.filter((x: unknown) => typeof x === 'string') : []
+      if (resolved.followsConfigOf) {
+        // The leader's team may name the follower itself (OKOSKA delegating to
+        // KISOKOS): for the follower that is a self-reference, which
+        // sanitizeTeamConfig never lets an agent store for itself. Drop it.
+        if (reportsTo === name) reportsTo = null
+        delegatesTo = delegatesTo.filter((n: string) => n !== name)
+        trustFrom = trustFrom.filter((n: string) => n !== name)
+      }
       return { role, reportsTo, delegatesTo, autoDelegation, trustFrom }
     }
   } catch { /* fall through */ }
@@ -81,6 +90,8 @@ export function resolveAgentSecurityProfile(name: string): string {
 }
 
 export function writeAgentTeam(name: string, team: TeamConfig): void {
+  // A follower's team is its leader's: refuse rather than write a value no reader would use.
+  assertNotFollower(name)
   const configPath = join(agentDir(name), 'agent-config.json')
   let config: Record<string, unknown> = {}
   try { config = JSON.parse(readFileOr(configPath, '{}')) } catch {}
@@ -177,6 +188,9 @@ export function reportsToCreatesCycle(
 // fall back to the main agent, and anyone who delegated to them drops the id.
 export function cleanupTeamReferences(removedName: string): void {
   for (const other of listAgentNames()) {
+    // A follower holds no team of its own: its leader's entry is cleaned in
+    // this same loop, and writeAgentTeam would refuse the follower anyway.
+    if (readAgentFollowTarget(other)) continue
     const team = readAgentTeam(other)
     let dirty = false
     if (team.reportsTo === removedName) {

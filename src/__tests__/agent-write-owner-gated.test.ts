@@ -89,6 +89,8 @@ describe('PUT /api/agents/:name with the bare shared token', () => {
   const values: Record<string, unknown> = {
     claudeMd: '# injected\n', soulMd: 'injected', mcpJson: '{"mcpServers":{"x":{"command":"true"}}}',
     authMode: 'shared', apiKey: 'k', claudePlan: '', memoryIsolation: true, customProvider: null,
+    // BELA 6891: null (stop following) is the value that needs no leader to exist and still counts as present.
+    followConfigOf: null,
   }
   for (const field of AGENT_PUT_OWNER_FIELDS) {
     it(`${field}: 403 owner_session_required, and no file changed`, async () => {

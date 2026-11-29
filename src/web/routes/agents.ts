@@ -54,6 +54,12 @@ import {
   KNOWN_VOICE_MODELS,
   readAgentCustomProvider,
   writeAgentCustomProvider,
+  resolveAgentConfig,
+  readAgentFollowTarget,
+  writeAgentFollowConfig,
+  describeFollowProblem,
+  FollowTargetError,
+  FollowerConfigError,
   type AuthMode,
 } from '../agent-config.js'
 import { readClaudePlans, resolveAgentConfigDir } from '../claude-plans.js'
@@ -119,7 +125,7 @@ import { RemoteStatusCache } from '../remote-status-cache.js'
 import type { AgentRunState } from '../ssh-tmux.js'
 import { readActiveModelFromProjectDir, readContextTokensFromProjectDir } from '../active-model.js'
 import { detectPaneState, detectPermissionMode } from '../../pane-state.js'
-import { checkAgentPutFields, checkConfigPutFields, AGENT_PUT_WRITABLE_FIELDS, agentPutOwnerFields } from '../agent-put-fields.js'
+import { checkAgentPutFields, checkConfigPutFields, AGENT_PUT_WRITABLE_FIELDS, agentPutOwnerFields, agentPutFollowedFields } from '../agent-put-fields.js'
 import { detectReauthNeeded } from '../reauth-detect.js'
 import { readAutoRestartConfig, writeAutoRestartConfig } from '../auto-restart-store.js'
 import { readContextGuardConfig, mergeContextGuardConfig } from '../context-guard-store.js'
@@ -412,6 +418,14 @@ interface AgentSummary {
    *  reports the existing resolution, it does not change it. */
   modelProfile: string | null
   modelSource: 'explicit_model' | 'model_profile' | 'default'
+  /** BELA 6891: the agent whose configuration this one follows (agent-config.json followConfigOf), else null.
+   *  model, effort, plan, login and the rest then come from that agent; only displayName (and the channel and
+   *  remote bindings) are this agent's own. */
+  followsConfigOf: string | null
+  /** The leader's display name for the UI (the id itself when it cannot be read). */
+  followsConfigOfLabel: string | null
+  /** Why the follow link is unusable (the agent will not start), else null. */
+  followError: string | null
   /** Upstream 68f5c43a (plan 8.4, D11): the trace of an interrupted package update, or null. */
   interruptedUpdate: { from: string; to: string; startedAt: string } | null
   modelProfileError: string | null
@@ -487,8 +501,10 @@ function getAgentSummary(name: string): AgentSummary {
   const hasSoulMd = soulMd.trim().length > 0
   // Card c755f4b2 Block B: resolve once and report both the answer and how it
   // was reached, so "configured" and "resolved" are never conflated in the API.
-  let agentModelConfig: { model?: unknown; modelProfile?: unknown } = {}
-  try { agentModelConfig = JSON.parse(readFileOr(join(dir, 'agent-config.json'), '{}')) } catch { /* defaults */ }
+  // BELA 6891: the EFFECTIVE config (a follower's comes from its leader), so
+  // modelProfile / brokenCustomModel describe what the agent actually runs on.
+  const configResolution = resolveAgentConfig(name)
+  const agentModelConfig: { model?: unknown; modelProfile?: unknown } = configResolution.config
   const modelResolution = resolveAgentModelDetailed(name)
 
   // Resolve run state through the cache (remote agents) so listing the fleet
@@ -529,6 +545,15 @@ function getAgentSummary(name: string): AgentSummary {
     model: modelResolution.model,
     modelProfile: typeof agentModelConfig.modelProfile === 'string' ? agentModelConfig.modelProfile : null,
     modelSource: modelResolution.source,
+    followsConfigOf: configResolution.followsConfigOf,
+    followsConfigOfLabel: (() => {
+      const leader = configResolution.followsConfigOf
+      if (!leader) return null
+      try { return configResolution.followProblem ? leader : readAgentDisplayName(leader) } catch { return leader }
+    })(),
+    followError: configResolution.followsConfigOf && configResolution.followProblem
+      ? describeFollowProblem(name, configResolution.followsConfigOf, configResolution.followProblem)
+      : null,
     modelProfileError: modelResolution.error ?? null,
     activeModel: running ? readActiveModelFromProjectDir(dir, runningSince ?? undefined, resolveAgentConfigDir(name).configDir ?? undefined) : null,
     runningSince,
@@ -2191,6 +2216,7 @@ export async function tryHandleAgents(ctx: RouteContext, webDir: string): Promis
       authMode?: AuthMode; apiKey?: string; claudePlan?: string; memoryIsolation?: boolean
       modelProfile?: string | null
       customProvider?: string | null
+      followConfigOf?: string | null
     }
 
     // Unknown fields are rejected rather than silently dropped -- see
@@ -2237,6 +2263,64 @@ export async function tryHandleAgents(ctx: RouteContext, webDir: string): Promis
         message: 'This agent comes from a package: its CLAUDE.md must start with the two import lines (PACKAGE.md, an empty line, LOCAL.md), with nothing before them. Put them back at the very top, then save again.',
       }, 409)
       return true
+    }
+
+    // BELA 6891: config following. Runs before the first write below.
+    //  - followConfigOf: "<leader>" turns following on. It cannot ride along
+    //    with a followed field (model, plan, ...): those would be thrown away
+    //    by the very same request, which is the silent loss this guards against.
+    //  - followConfigOf: null (or '') turns it off, writing the current
+    //    effective config into this agent's own file first, so the rest of the
+    //    body then applies to an ordinary agent. If a later check in this
+    //    handler refuses the body, the agent stays unfollowed on that
+    //    materialized config: its effective settings are unchanged either way.
+    //  - Without followConfigOf, a followed field on a follower is a 409: the
+    //    change belongs on the leader, and writing it here would either be
+    //    ignored or quietly break the link.
+    {
+      const followedFields = agentPutFollowedFields(data as Record<string, unknown>)
+      if (data.followConfigOf !== undefined) {
+        if (data.followConfigOf !== null && typeof data.followConfigOf !== 'string') {
+          json(res, { error: 'followConfigOf must be an agent id, or null to stop following' }, 400)
+          return true
+        }
+        const target = typeof data.followConfigOf === 'string' ? data.followConfigOf.trim() : ''
+        if (target) {
+          if (followedFields.length > 0) {
+            json(res, {
+              error: `followConfigOf cannot be set together with ${followedFields.join(', ')}: a follower takes those from ${target}.`,
+              fields: followedFields,
+            }, 400)
+            return true
+          }
+          try {
+            const r = writeAgentFollowConfig(name, target)
+            logger.info({ name, leader: target, droppedFields: r.droppedFields }, 'agent now follows another agent\'s config')
+          } catch (err) {
+            if (err instanceof FollowTargetError) {
+              json(res, { error: err.message, problem: err.problem }, 409)
+              return true
+            }
+            throw err
+          }
+        } else {
+          const before = readAgentFollowTarget(name)
+          writeAgentFollowConfig(name, null)
+          if (before) logger.info({ name, leader: before }, 'agent stopped following another agent\'s config (effective config written to its own file)')
+        }
+      } else if (followedFields.length > 0) {
+        const leader = readAgentFollowTarget(name)
+        if (leader) {
+          json(res, {
+            error: 'follows_config',
+            followsConfigOf: leader,
+            fields: followedFields,
+            message: `${readAgentDisplayName(name)} a(z) ${readAgentDisplayName(leader)} beállításait követi (${followedFields.join(', ')}). ` +
+              `Ezt ${readAgentDisplayName(leader)} beállításainál módosítsd, vagy előbb kapcsold ki a követést.`,
+          }, 409)
+          return true
+        }
+      }
     }
 
     if (data.memoryIsolation !== undefined) {
@@ -2408,6 +2492,10 @@ export async function tryHandleAgents(ctx: RouteContext, webDir: string): Promis
         voiceModel: data.voiceModel,
       })
     } catch (err: unknown) {
+      if (err instanceof FollowerConfigError) {
+        json(res, { error: err.message, followsConfigOf: err.leader }, 409)
+        return true
+      }
       json(res, { error: err instanceof Error ? err.message : 'invalid config' }, 400)
       return true
     }

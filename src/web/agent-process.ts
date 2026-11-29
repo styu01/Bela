@@ -34,7 +34,8 @@ import {
 } from '../pane-state.js'
 import { beginRestart, endRestart } from './restart-lock.js'
 import { protectTrailingSemicolon } from './tmux-keys.js'
-import { agentDir, listAgentNames, readAgentModel, readAgentEffort, readAgentClaudeConfigDir, readAgentClaudePlan, readAgentChannelProvider, readAgentAuthMode, readAgentDisplayName, readAgentRemoteConfig, readAgentRemoteHost, readAgentMemoryIsolation, readAgentCustomProvider } from './agent-config.js'
+import { agentDir, listAgentNames, readAgentModel, readAgentEffort, readAgentClaudeConfigDir, readAgentClaudePlan, readAgentChannelProvider, readAgentAuthMode, readAgentDisplayName, readAgentRemoteConfig, readAgentRemoteHost, readAgentMemoryIsolation, readAgentCustomProvider, followStartRefusal } from './agent-config.js'
+import { noteFollowerLaunch } from './follower-launch-note.js'
 import { resolveAgentConfigDir } from './claude-plans.js'
 import { loadCustomProvider, type CustomProviderDef } from './custom-providers.js'
 import { provisionMemoryBoundaryDir } from './memory-boundary.js'
@@ -1460,6 +1461,7 @@ function startRemoteAgentProcess(
   if (state === 'unreachable') {
     return { ok: false, error: `Remote host '${host}' unreachable -- refusing to start (cannot confirm state)` }
   }
+  noteFollowerLaunch(name, { hasOwnApiKey: (n) => !!getSecret(`agent-${n}-api-key`) })
 
   ensureControlDir()
   cleanStaleSshSockets(host)
@@ -1524,6 +1526,15 @@ export async function startAgentProcess(name: string, opts: { fresh?: boolean } 
     logger.warn({ name, refusal: packageRefusal }, 'agent start refused by the package guard')
     return { ok: false, error: packageRefusal }
   }
+  // BELA 6891: a follower whose follow link is broken (leader missing,
+  // unreadable, or a follower itself) must not launch on whatever is left --
+  // that would be a stale or default model nobody chose. Before the remote
+  // branch too: the link decides model and login there as well.
+  const followRefusal = followStartRefusal(name)
+  if (followRefusal !== null) {
+    logger.error({ name, refusal: followRefusal }, 'agent start refused: its config follow link is broken')
+    return { ok: false, error: followRefusal }
+  }
   // Upstream 7eaef333 (PRI3HARDEN1118 point 2): PACKAGE.md + LOCAL.md scanned in report mode on every start, as the
   // EPERM fallback does; nothing is blocked here.
   reportPackageLayersAtStart(name, dir)
@@ -1554,6 +1565,10 @@ export async function startAgentProcess(name: string, opts: { fresh?: boolean } 
 
 
   if (isAgentRunning(name)) return { ok: false, error: 'Agent is already running' }
+
+  // A follower's followed values for this launch, logged (and diffed against
+  // its previous launch). No-op for an agent that follows nobody.
+  noteFollowerLaunch(name, { hasOwnApiKey: (n) => !!getSecret(`agent-${n}-api-key`) })
 
   const agentProvider = resolveAgentProvider(name)
   const provider = getProvider(agentProvider)
@@ -2208,6 +2223,15 @@ export async function restartAgentProcess(name: string, opts: { fresh?: boolean 
     return { ok: false, error: 'A restart is already in flight for this agent' }
   }
   try {
+    // BELA 6891: startAgentProcess would refuse a follower with a broken link,
+    // AFTER this function had already stopped it. Refuse before the stop, so a
+    // restart (context guard, model fallback, dashboard) never turns a running
+    // follower into a stopped one it cannot bring back.
+    const followRefusal = followStartRefusal(name)
+    if (followRefusal !== null) {
+      logger.error({ name, refusal: followRefusal }, 'agent restart refused before stopping: its config follow link is broken')
+      return { ok: false, error: followRefusal }
+    }
     if (isAgentRunning(name)) {
       const stopResult = await stopAgentProcess(name)
       if (!stopResult.ok) return { ok: false, error: stopResult.error || 'Failed to stop running agent before restart' }

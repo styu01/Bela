@@ -72,6 +72,258 @@ export function resolveModelId(raw: string): string {
   return MODEL_ALIASES[raw] || raw
 }
 
+// ---- config following (BELA 6891, 2026-11-29) --------------------------------
+//
+// An agent may name another agent whose configuration it follows:
+//
+//   agents/kisokos/agent-config.json  {"followConfigOf": "okoska", "displayName": "KISOKOS"}
+//
+// Following is resolved at READ time, never by copying: every reader below
+// goes through resolveAgentConfig(), which hands a follower the leader's
+// CURRENT file with only FOLLOWER_LOCAL_FIELDS taken from the follower's own.
+// So whoever changes the leader -- the dashboard model picker, a hand edit on
+// an account switch -- the follower's next start already reads the new value;
+// there is no copy that can drift and no sync job to forget.
+//
+// Local fields, and why each one cannot follow:
+//   followConfigOf  the link itself.
+//   displayName     the follower's own name (the one field the owner named).
+//   channelProvider binds the agent to ITS OWN channel state (bot token .env,
+//                   enabledPlugins) under its own directory; a followed value
+//                   would point the follower at a channel it has no token for.
+//   remoteHost/remoteWorkdir  the remote working directory holds the agent's
+//                   own CLAUDE.md and session; a followed value would launch
+//                   the follower inside the leader's folder.
+//
+// Rules: one level only (a leader may not itself follow, and an agent that is
+// followed may not start following); no self-follow; the main agent can
+// neither follow nor be followed (its config lives elsewhere and channels.sh
+// launches it). When the link is broken -- leader missing, unreadable, or a
+// follower itself -- the resolved config carries the local fields ONLY and a
+// followProblem, and the start path refuses to launch (followStartRefusal), so
+// a follower never silently runs on a stale or default configuration.
+//
+// Writes: every config writer below refuses a follower (FollowerConfigError),
+// except the writers of local fields. The only way to change a follower's
+// followed settings is to change its leader, or to turn following off
+// explicitly (writeAgentFollowConfig(name, null)), which writes the current
+// effective config into the follower's own file so nothing changes abruptly.
+
+export const FOLLOW_CONFIG_FIELD = 'followConfigOf'
+
+export const FOLLOWER_LOCAL_FIELDS: readonly string[] = [
+  FOLLOW_CONFIG_FIELD, 'displayName', 'channelProvider', 'remoteHost', 'remoteWorkdir',
+]
+
+// Mirrored in scripts/agent-launch-model.py (the watchdog's reader).
+const FOLLOW_LEADER_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/
+
+export type FollowProblem =
+  | 'self_follow'
+  | 'leader_is_main'
+  | 'invalid_leader'
+  | 'leader_missing'
+  | 'leader_unreadable'
+  | 'leader_is_follower'
+  | 'has_followers'
+
+export class FollowerConfigError extends Error {
+  readonly follower: string
+  readonly leader: string
+  constructor(follower: string, leader: string) {
+    super(
+      `${follower} follows the configuration of ${leader}: change ${leader} instead, ` +
+      `or turn following off first (PUT /api/agents/${follower} {"followConfigOf": null}).`,
+    )
+    this.name = 'FollowerConfigError'
+    this.follower = follower
+    this.leader = leader
+  }
+}
+
+export class FollowTargetError extends Error {
+  readonly problem: FollowProblem
+  constructor(follower: string, leader: string, problem: FollowProblem) {
+    super(describeFollowProblem(follower, leader, problem))
+    this.name = 'FollowTargetError'
+    this.problem = problem
+  }
+}
+
+export function describeFollowProblem(follower: string, leader: string, problem: FollowProblem): string {
+  switch (problem) {
+    case 'self_follow': return `${follower} cannot follow its own configuration.`
+    case 'leader_is_main': return `${follower} cannot follow the main agent (${leader}): its configuration is managed elsewhere.`
+    case 'invalid_leader': return `${follower} follows "${leader}", which is not a valid agent name.`
+    case 'leader_missing': return `${follower} follows ${leader}, but ${leader} has no agent-config.json (agent missing or deleted).`
+    case 'leader_unreadable': return `${follower} follows ${leader}, but ${leader}'s agent-config.json is not a readable JSON object.`
+    case 'leader_is_follower': return `${follower} follows ${leader}, but ${leader} follows another agent itself; only one level is allowed.`
+    case 'has_followers': return `${follower} is followed by other agents, so it cannot follow ${leader} (only one level is allowed).`
+  }
+}
+
+function agentConfigPath(name: string): string {
+  return join(agentDir(name), 'agent-config.json')
+}
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return !!v && typeof v === 'object' && !Array.isArray(v)
+}
+
+// The agent's OWN file, with the historical leniency of every reader here: an
+// unreadable or non-object config reads as {}.
+function readOwnAgentConfig(name: string): Record<string, unknown> {
+  try {
+    const parsed: unknown = JSON.parse(readFileOr(agentConfigPath(name), '{}'))
+    return isPlainObject(parsed) ? parsed : {}
+  } catch {
+    return {}
+  }
+}
+
+function followTargetOf(config: unknown): string | null {
+  if (!isPlainObject(config)) return null
+  const raw = config[FOLLOW_CONFIG_FIELD]
+  return typeof raw === 'string' && raw.trim() ? raw.trim() : null
+}
+
+/** The leader this agent follows according to its own file, or null. The main agent never follows. */
+export function readAgentFollowTarget(name: string): string | null {
+  if (name === MAIN_AGENT_ID) return null
+  return followTargetOf(readOwnAgentConfig(name))
+}
+
+/** Agents (hidden workers included) whose own file names `leader`. */
+export function listFollowersOf(leader: string): string[] {
+  return listAllAgentNames().filter((n) => n !== leader && readAgentFollowTarget(n) === leader)
+}
+
+// Can `follower` follow `leader` right now? Returns the leader's config when
+// it can. Used both at resolution time and when a link is being created.
+function checkFollowTarget(
+  follower: string,
+  leader: string,
+): { ok: true; leaderConfig: Record<string, unknown> } | { ok: false; problem: FollowProblem } {
+  if (leader === follower) return { ok: false, problem: 'self_follow' }
+  if (leader === MAIN_AGENT_ID) return { ok: false, problem: 'leader_is_main' }
+  // A plain directory name only. safeJoin alone would accept "okoska/." or
+  // "x/.." (they stay inside agents/), which would make two spellings of one
+  // leader and break the one-level and has-followers checks that compare names.
+  if (!FOLLOW_LEADER_NAME_RE.test(leader)) return { ok: false, problem: 'invalid_leader' }
+  let path: string
+  try { path = agentConfigPath(leader) } catch { return { ok: false, problem: 'invalid_leader' } }
+  if (!isKnownAgent(leader) || !existsSync(path)) return { ok: false, problem: 'leader_missing' }
+  let parsed: unknown
+  try { parsed = JSON.parse(readFileSync(path, 'utf-8')) } catch { return { ok: false, problem: 'leader_unreadable' } }
+  if (!isPlainObject(parsed)) return { ok: false, problem: 'leader_unreadable' }
+  if (followTargetOf(parsed)) return { ok: false, problem: 'leader_is_follower' }
+  return { ok: true, leaderConfig: parsed }
+}
+
+function pickFields(config: Record<string, unknown>, fields: readonly string[]): Record<string, unknown> {
+  const out: Record<string, unknown> = {}
+  for (const f of fields) if (f in config) out[f] = config[f]
+  return out
+}
+
+function omitFields(config: Record<string, unknown>, fields: readonly string[]): Record<string, unknown> {
+  const out: Record<string, unknown> = {}
+  for (const [k, v] of Object.entries(config)) if (!fields.includes(k)) out[k] = v
+  return out
+}
+
+export interface AgentConfigResolution {
+  /** What every reader acts on: the own file, or for a follower the leader's file with the local fields overlaid. */
+  config: Record<string, unknown>
+  /** The leader named in the agent's own file, or null for an agent that follows nobody. */
+  followsConfigOf: string | null
+  /** Why the link is unusable, or null. When set, `config` holds the local fields only. */
+  followProblem: FollowProblem | null
+}
+
+export function resolveAgentConfig(name: string): AgentConfigResolution {
+  const own = readOwnAgentConfig(name)
+  const leader = name === MAIN_AGENT_ID ? null : followTargetOf(own)
+  if (!leader) return { config: own, followsConfigOf: null, followProblem: null }
+  const local = pickFields(own, FOLLOWER_LOCAL_FIELDS)
+  const check = checkFollowTarget(name, leader)
+  if (!check.ok) return { config: local, followsConfigOf: leader, followProblem: check.problem }
+  return {
+    config: { ...omitFields(check.leaderConfig, FOLLOWER_LOCAL_FIELDS), ...local },
+    followsConfigOf: leader,
+    followProblem: null,
+  }
+}
+
+/** Start guard: a reason to refuse launching this agent because its follow link is broken, else null. */
+export function followStartRefusal(name: string): string | null {
+  const r = resolveAgentConfig(name)
+  if (!r.followsConfigOf || !r.followProblem) return null
+  return describeFollowProblem(name, r.followsConfigOf, r.followProblem)
+}
+
+// Read-modify-write of the agent's OWN file. Refuses a follower unless the
+// caller writes a local field only (allowFollower).
+function updateOwnAgentConfig(
+  name: string,
+  mutate: (config: Record<string, unknown>) => void,
+  opts: { allowFollower?: boolean; configPath?: string } = {},
+): void {
+  const configPath = opts.configPath ?? agentConfigPath(name)
+  let config: Record<string, unknown> = {}
+  try { config = JSON.parse(readFileOr(configPath, '{}')) } catch { /* start fresh */ }
+  if (!opts.allowFollower && name !== MAIN_AGENT_ID) {
+    const leader = followTargetOf(config)
+    if (leader) throw new FollowerConfigError(name, leader)
+  }
+  mutate(config)
+  atomicWriteFileSync(configPath, JSON.stringify(config, null, 2))
+}
+
+/** Refuse when `name` is a follower: for callers that write follower-shaped state outside this module. */
+export function assertNotFollower(name: string): void {
+  const leader = readAgentFollowTarget(name)
+  if (leader) throw new FollowerConfigError(name, leader)
+}
+
+export interface FollowWriteResult {
+  followsConfigOf: string | null
+  /** Own fields that stopped mattering when the link was made (they were overridden by the leader's). */
+  droppedFields: string[]
+}
+
+/**
+ * Turn following on (leader id) or off (null).
+ *
+ * On: the leader must be usable right now and `name` must not be followed by
+ * anyone (one level). The own file keeps its local fields only; the rest would
+ * be dead weight that a human reading the file would take for live settings.
+ *
+ * Off: the CURRENT effective config is written into the own file, so the
+ * agent's next start uses exactly what it would have used while following.
+ * When the link was broken, only the local fields exist to keep.
+ */
+export function writeAgentFollowConfig(name: string, leader: string | null): FollowWriteResult {
+  if (name === MAIN_AGENT_ID) throw new Error('The main agent cannot follow another agent.')
+  const configPath = agentConfigPath(name)
+  if (leader === null) {
+    const r = resolveAgentConfig(name)
+    if (!r.followsConfigOf) return { followsConfigOf: null, droppedFields: [] }
+    const materialized = omitFields(r.config, [FOLLOW_CONFIG_FIELD])
+    atomicWriteFileSync(configPath, JSON.stringify(materialized, null, 2))
+    return { followsConfigOf: null, droppedFields: [] }
+  }
+  const target = leader.trim()
+  const check = checkFollowTarget(name, target)
+  if (!check.ok) throw new FollowTargetError(name, target, check.problem)
+  if (listFollowersOf(name).length > 0) throw new FollowTargetError(name, target, 'has_followers')
+  const own = readOwnAgentConfig(name)
+  const kept = pickFields(own, FOLLOWER_LOCAL_FIELDS.filter((f) => f !== FOLLOW_CONFIG_FIELD))
+  const droppedFields = Object.keys(own).filter((k) => !FOLLOWER_LOCAL_FIELDS.includes(k))
+  atomicWriteFileSync(configPath, JSON.stringify({ [FOLLOW_CONFIG_FIELD]: target, ...kept }, null, 2))
+  return { followsConfigOf: target, droppedFields }
+}
+
 // ---- model-profile map (deployment-local, card c755f4b2 Block B) -------------
 //
 // store/ is gitignored, so the concrete profile -> model mapping never leaves
@@ -107,13 +359,10 @@ export function invalidateModelProfileMapCache(): void {
 // Full resolution result, for callers that need to show or log WHY an agent is
 // on a given model (the /api/agents payload, the profile canary).
 export function resolveAgentModelDetailed(name: string): ModelResolution {
-  const configPath = join(agentDir(name), 'agent-config.json')
-  let config: AgentModelConfig
-  try {
-    config = JSON.parse(readFileOr(configPath, '{}')) as AgentModelConfig
-  } catch {
-    return { model: DEFAULT_MODEL, source: 'default' }
-  }
+  // A follower resolves through its leader's file (resolveAgentConfig). An
+  // unreadable own config reads as {} there, which resolves to the default --
+  // the same answer the old parse-failure branch gave.
+  const config = resolveAgentConfig(name).config as AgentModelConfig
   return resolveAgentModelFromConfig(config, readModelProfileMap(), DEFAULT_MODEL, resolveModelId)
 }
 
@@ -140,9 +389,8 @@ export function readAgentModel(name: string): string {
 // default" contract as scripts/channels.sh's resolve_main_effort() and
 // channel-monitor.ts's readConfiguredMainEffort() for the main agent.
 export function readAgentEffort(name: string): string {
-  const configPath = join(agentDir(name), 'agent-config.json')
   try {
-    const config = JSON.parse(readFileOr(configPath, '{}'))
+    const config = resolveAgentConfig(name).config
     const raw = typeof config.effortLevel === 'string' ? config.effortLevel.trim() : ''
     if (raw) return raw
   } catch { /* fall through -- unreadable config just means no explicit effort */ }
@@ -153,27 +401,21 @@ export function readAgentEffort(name: string): string {
 // null: an absent field and an explicit null must not become two ways of
 // saying the same thing in a config a human also edits by hand.
 export function writeAgentModelProfile(name: string, profile: string | null): void {
-  const configPath = join(agentDir(name), 'agent-config.json')
-  let config: Record<string, unknown> = {}
-  try { config = JSON.parse(readFileOr(configPath, '{}')) } catch { /* start fresh */ }
-  if (profile === null) delete config.modelProfile
-  else config.modelProfile = profile
-  atomicWriteFileSync(configPath, JSON.stringify(config, null, 2))
+  updateOwnAgentConfig(name, (config) => {
+    if (profile === null) delete config.modelProfile
+    else config.modelProfile = profile
+  })
 }
 
 export function writeAgentModel(name: string, model: string): void {
   if (!isValidModelId(model)) throw new InvalidModelIdError(model)
-  const configPath = join(agentDir(name), 'agent-config.json')
-  let config: Record<string, unknown> = {}
-  try { config = JSON.parse(readFileOr(configPath, '{}')) } catch {}
-  config.model = model
-  atomicWriteFileSync(configPath, JSON.stringify(config, null, 2))
+  updateOwnAgentConfig(name, (config) => { config.model = model })
 }
 
 export function readAgentDisplayName(name: string): string {
-  const configPath = join(agentDir(name), 'agent-config.json')
   try {
-    const config = JSON.parse(readFileOr(configPath, '{}'))
+    // displayName is a local field: a follower keeps its own (never the leader's).
+    const config = resolveAgentConfig(name).config
     const raw = typeof config.displayName === 'string' ? config.displayName.trim() : ''
     if (raw) return raw
   } catch { /* fall through */ }
@@ -182,19 +424,14 @@ export function readAgentDisplayName(name: string): string {
 }
 
 export function writeAgentDisplayName(name: string, displayName: string): void {
-  const configPath = join(agentDir(name), 'agent-config.json')
-  let config: Record<string, unknown> = {}
-  try { config = JSON.parse(readFileOr(configPath, '{}')) } catch {}
-  config.displayName = displayName
-  atomicWriteFileSync(configPath, JSON.stringify(config, null, 2))
+  updateOwnAgentConfig(name, (config) => { config.displayName = displayName }, { allowFollower: true })
 }
 
 export function readAgentSecurityProfile(name: string): string {
-  const configPath = join(agentDir(name), 'agent-config.json')
   try {
-    const config = JSON.parse(readFileOr(configPath, '{}'))
+    const config = resolveAgentConfig(name).config
     if (typeof config.securityProfile === 'string' && config.securityProfile.trim()) {
-      return config.securityProfile.trim()
+      return (config.securityProfile as string).trim()
     }
   } catch { /* fall through */ }
   return 'default'
@@ -297,8 +534,7 @@ export function resolveClaudeConfigDir(
 // default. When null, no env var is injected and Claude Code uses its built-in
 // default location (`~/.claude/` on macOS/Linux).
 export function readAgentClaudeConfigDir(name: string): string | null {
-  const configPath = join(agentDir(name), 'agent-config.json')
-  return resolveClaudeConfigDir(readFileOr(configPath, '{}'), homedir())
+  return resolveClaudeConfigDir(JSON.stringify(resolveAgentConfig(name).config), homedir())
 }
 
 // --- Remote agent config (remoteHost + remoteWorkdir) ---
@@ -347,8 +583,8 @@ export function resolveRemoteConfig(rawConfigJson: string): RemoteAgentConfig {
 }
 
 export function readAgentRemoteConfig(name: string): RemoteAgentConfig {
-  const configPath = join(agentDir(name), 'agent-config.json')
-  return resolveRemoteConfig(readFileOr(configPath, '{}'))
+  // remoteHost/remoteWorkdir are local fields: a follower keeps its own.
+  return resolveRemoteConfig(JSON.stringify(resolveAgentConfig(name).config))
 }
 
 // Convenience for the many callers that only need the host to decide whether a
@@ -367,15 +603,14 @@ export function writeAgentRemoteConfig(
 ): { ok: true; remote: RemoteAgentConfig } | { ok: false; error: string } {
   const h = host.trim()
   const w = workdir.trim()
-  const configPath = join(agentDir(name), 'agent-config.json')
-  let config: Record<string, unknown> = {}
-  try { config = JSON.parse(readFileOr(configPath, '{}')) } catch {}
 
-  // Clearing: both empty -> remove the fields, agent becomes local.
+  // Clearing: both empty -> remove the fields, agent becomes local. Local
+  // fields, so a follower may write them (see FOLLOWER_LOCAL_FIELDS).
   if (!h && !w) {
-    delete config.remoteHost
-    delete config.remoteWorkdir
-    atomicWriteFileSync(configPath, JSON.stringify(config, null, 2))
+    updateOwnAgentConfig(name, (config) => {
+      delete config.remoteHost
+      delete config.remoteWorkdir
+    }, { allowFollower: true })
     return { ok: true, remote: { host: null, workdir: null } }
   }
 
@@ -390,16 +625,17 @@ export function writeAgentRemoteConfig(
       error: 'Invalid remoteHost (alias or user@host, no port/metachars) or remoteWorkdir (must be an absolute path without `..`).',
     }
   }
-  config.remoteHost = probe.host
-  config.remoteWorkdir = probe.workdir
-  atomicWriteFileSync(configPath, JSON.stringify(config, null, 2))
+  updateOwnAgentConfig(name, (config) => {
+    config.remoteHost = probe.host
+    config.remoteWorkdir = probe.workdir
+  }, { allowFollower: true })
   return { ok: true, remote: probe }
 }
 
 export function readAgentChannelProvider(name: string): string | null {
-  const configPath = join(agentDir(name), 'agent-config.json')
   try {
-    const config = JSON.parse(readFileOr(configPath, '{}'))
+    // channelProvider is a local field: a follower keeps its own channel binding.
+    const config = resolveAgentConfig(name).config
     if (typeof config.channelProvider === 'string' && config.channelProvider.trim()) {
       return config.channelProvider.trim()
     }
@@ -408,11 +644,7 @@ export function readAgentChannelProvider(name: string): string | null {
 }
 
 export function writeAgentChannelProvider(name: string, provider: string): void {
-  const configPath = join(agentDir(name), 'agent-config.json')
-  let config: Record<string, unknown> = {}
-  try { config = JSON.parse(readFileOr(configPath, '{}')) } catch {}
-  config.channelProvider = provider
-  atomicWriteFileSync(configPath, JSON.stringify(config, null, 2))
+  updateOwnAgentConfig(name, (config) => { config.channelProvider = provider }, { allowFollower: true })
 }
 
 export type AuthMode = 'shared' | 'own_team' | 'api'
@@ -420,9 +652,8 @@ export type AuthMode = 'shared' | 'own_team' | 'api'
 const VALID_AUTH_MODES = new Set<AuthMode>(['shared', 'own_team', 'api'])
 
 export function readAgentAuthMode(name: string): AuthMode {
-  const configPath = join(agentDir(name), 'agent-config.json')
   try {
-    const config = JSON.parse(readFileOr(configPath, '{}'))
+    const config = resolveAgentConfig(name).config
     if (typeof config.authMode === 'string' && VALID_AUTH_MODES.has(config.authMode as AuthMode)) {
       return config.authMode as AuthMode
     }
@@ -436,9 +667,8 @@ export function readAgentAuthMode(name: string): AuthMode {
 // the shared install-root key. See src/web/memory-boundary.ts for the full
 // mechanism and trade-offs. Absent/false = current shared behavior, unchanged.
 export function readAgentMemoryIsolation(name: string): boolean {
-  const configPath = join(agentDir(name), 'agent-config.json')
   try {
-    const config = JSON.parse(readFileOr(configPath, '{}'))
+    const config = resolveAgentConfig(name).config
     return config.memoryIsolation === true
   } catch { /* fall through */ }
   return false
@@ -447,29 +677,19 @@ export function readAgentMemoryIsolation(name: string): boolean {
 // Persist the opt-in memoryIsolation flag. `false` removes the key so the
 // config file stays minimal and the default-OFF semantics remain explicit.
 export function writeAgentMemoryIsolation(name: string, enabled: boolean): void {
-  const configPath = join(agentDir(name), 'agent-config.json')
-  let config: Record<string, unknown> = {}
-  try { config = JSON.parse(readFileOr(configPath, '{}')) } catch {}
-  if (enabled) config.memoryIsolation = true
-  else delete config.memoryIsolation
-  atomicWriteFileSync(configPath, JSON.stringify(config, null, 2))
+  updateOwnAgentConfig(name, (config) => {
+    if (enabled) config.memoryIsolation = true
+    else delete config.memoryIsolation
+  })
 }
 
 export function writeAgentAuthMode(name: string, mode: AuthMode): void {
   if (!VALID_AUTH_MODES.has(mode)) return
-  const configPath = join(agentDir(name), 'agent-config.json')
-  let config: Record<string, unknown> = {}
-  try { config = JSON.parse(readFileOr(configPath, '{}')) } catch {}
-  config.authMode = mode
-  atomicWriteFileSync(configPath, JSON.stringify(config, null, 2))
+  updateOwnAgentConfig(name, (config) => { config.authMode = mode })
 }
 
 export function writeAgentSecurityProfile(name: string, profileId: string): void {
-  const configPath = join(agentDir(name), 'agent-config.json')
-  let config: Record<string, unknown> = {}
-  try { config = JSON.parse(readFileOr(configPath, '{}')) } catch {}
-  config.securityProfile = profileId
-  atomicWriteFileSync(configPath, JSON.stringify(config, null, 2))
+  updateOwnAgentConfig(name, (config) => { config.securityProfile = profileId })
 }
 
 // Optional per-agent named Claude subscription plan. Stores a registry id
@@ -480,9 +700,8 @@ export function writeAgentSecurityProfile(name: string, profileId: string): void
 // path. When unset (null), launch falls back to the raw claudeConfigDir and
 // then to Claude Code's default -- fully backwards-compatible.
 export function readAgentClaudePlan(name: string): string | null {
-  const configPath = join(agentDir(name), 'agent-config.json')
   try {
-    const config = JSON.parse(readFileOr(configPath, '{}'))
+    const config = resolveAgentConfig(name).config
     const value = config.claudePlan
     if (typeof value === 'string' && value.trim()) return value.trim()
   } catch { /* fall through */ }
@@ -493,13 +712,11 @@ export function readAgentClaudePlan(name: string): string | null {
 // Clearing removes the key so the agent reverts to the raw-configDir/default
 // resolution path.
 export function writeAgentClaudePlan(name: string, planId: string): void {
-  const configPath = join(agentDir(name), 'agent-config.json')
-  let config: Record<string, unknown> = {}
-  try { config = JSON.parse(readFileOr(configPath, '{}')) } catch {}
   const trimmed = planId.trim()
-  if (trimmed) config.claudePlan = trimmed
-  else delete config.claudePlan
-  atomicWriteFileSync(configPath, JSON.stringify(config, null, 2))
+  updateOwnAgentConfig(name, (config) => {
+    if (trimmed) config.claudePlan = trimmed
+    else delete config.claudePlan
+  })
 }
 
 // Sentinel filename. A subdirectory under agents/ that contains this empty
@@ -575,7 +792,11 @@ export const DEFAULT_VOICE_CONFIG: AgentVoiceConfig = {
 export function readAgentVoiceConfig(name: string): AgentVoiceConfig {
   const configPath = join(agentConfigRoot(name), 'agent-config.json')
   try {
-    const config = JSON.parse(readFileOr(configPath, '{}'))
+    // The main agent's file lives at the install root and never follows; a
+    // sub-agent resolves through resolveAgentConfig like every other reader.
+    const config = name === MAIN_AGENT_ID
+      ? JSON.parse(readFileOr(configPath, '{}'))
+      : resolveAgentConfig(name).config
     const vc = (config.voice ?? {}) as Partial<AgentVoiceConfig>
     return {
       responseMode: VALID_RESPONSE_MODES.has(vc.responseMode as VoiceResponseMode)
@@ -598,14 +819,13 @@ export function writeAgentVoiceConfig(name: string, patch: Partial<AgentVoiceCon
     throw new Error(`Unknown voiceModel: ${patch.voiceModel}`)
   }
   const configPath = join(agentConfigRoot(name), 'agent-config.json')
-  let config: Record<string, unknown> = {}
-  try { config = JSON.parse(readFileOr(configPath, '{}')) } catch {}
   const current = readAgentVoiceConfig(name)
-  config.voice = {
-    responseMode: patch.responseMode ?? current.responseMode,
-    voiceModel: patch.voiceModel ?? current.voiceModel,
-  }
-  atomicWriteFileSync(configPath, JSON.stringify(config, null, 2))
+  updateOwnAgentConfig(name, (config) => {
+    config.voice = {
+      responseMode: patch.responseMode ?? current.responseMode,
+      voiceModel: patch.voiceModel ?? current.voiceModel,
+    }
+  }, { configPath })
 }
 
 // ---- agent lookup ----------------------------------------------------------
@@ -652,28 +872,22 @@ function parsePersonaCapabilities(name: string): string[] {
 //   1. agent-config.json "capabilities" field (runtime override via PUT API)
 //   2. personas/<name>.md YAML frontmatter "capabilities:" line (auto-derived)
 export function readAgentCapabilities(name: string): string[] {
-  const configPath = join(agentDir(name), 'agent-config.json')
   try {
-    const config = JSON.parse(readFileOr(configPath, '{}'))
+    const config = resolveAgentConfig(name).config
     if (Array.isArray(config.capabilities)) return config.capabilities
   } catch { /* fall through to persona */ }
   return parsePersonaCapabilities(name)
 }
 
 export function writeAgentCapabilities(name: string, capabilities: string[]): void {
-  const configPath = join(agentDir(name), 'agent-config.json')
-  let config: Record<string, unknown> = {}
-  try { config = JSON.parse(readFileOr(configPath, '{}')) } catch {}
-  config.capabilities = capabilities
-  atomicWriteFileSync(configPath, JSON.stringify(config, null, 2))
+  updateOwnAgentConfig(name, (config) => { config.capabilities = capabilities })
 }
 
 // ---- per-agent custom provider ---------------------------------------------
 
 export function readAgentCustomProvider(name: string): string | null {
-  const configPath = join(agentDir(name), 'agent-config.json')
   try {
-    const config = JSON.parse(readFileOr(configPath, '{}'))
+    const config = resolveAgentConfig(name).config
     const value = config.customProvider
     if (typeof value === 'string' && value.trim()) return value.trim()
   } catch { /* fall through */ }
@@ -681,10 +895,8 @@ export function readAgentCustomProvider(name: string): string | null {
 }
 
 export function writeAgentCustomProvider(name: string, id: string | null): void {
-  const configPath = join(agentDir(name), 'agent-config.json')
-  let config: Record<string, unknown> = {}
-  try { config = JSON.parse(readFileOr(configPath, '{}')) } catch {}
-  if (id && id.trim()) config.customProvider = id.trim()
-  else delete config.customProvider
-  atomicWriteFileSync(configPath, JSON.stringify(config, null, 2))
+  updateOwnAgentConfig(name, (config) => {
+    if (id && id.trim()) config.customProvider = id.trim()
+    else delete config.customProvider
+  })
 }

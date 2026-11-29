@@ -15,8 +15,22 @@
 export const AGENT_PUT_WRITABLE_FIELDS = [
   'claudeMd', 'soulMd', 'mcpJson', 'model',
   'authMode', 'apiKey', 'claudePlan', 'memoryIsolation',
-  'modelProfile', 'customProvider',
+  'modelProfile', 'customProvider', 'followConfigOf',
 ] as const
+
+// BELA 6891: the agent-config.json fields a PUT can carry that a FOLLOWER
+// takes from its leader (agent-config.ts followConfigOf). Writing one of them
+// on a follower is a 409 unless the same body turns following off. apiKey is
+// listed with authMode because it is only ever stored alongside authMode=api.
+// claudeMd/soulMd/mcpJson are the follower's own files, not agent-config.json.
+export const AGENT_PUT_FOLLOWED_FIELDS = [
+  'model', 'modelProfile', 'authMode', 'apiKey', 'claudePlan', 'memoryIsolation', 'customProvider',
+] as const
+
+/** The followed fields present in a PUT body, in AGENT_PUT_FOLLOWED_FIELDS order. */
+export function agentPutFollowedFields(body: Record<string, unknown>): string[] {
+  return AGENT_PUT_FOLLOWED_FIELDS.filter((f) => body[f] !== undefined)
+}
 
 // APIAGENTWRITE1104: the fields that change what an agent is told (CLAUDE.md, SOUL.md), what it runs (.mcp.json: a
 // server there is a command started at the next launch), where its prompt goes (customProvider), which login or key it
@@ -27,6 +41,9 @@ export const AGENT_PUT_OWNER_FIELDS = [
   'claudeMd', 'soulMd', 'mcpJson',
   'authMode', 'apiKey', 'claudePlan', 'memoryIsolation',
   'customProvider',
+  // BELA 6891: following another agent changes which model and which login
+  // this agent runs under, the same class as claudePlan.
+  'followConfigOf',
 ] as const
 
 /** The owner-only fields present in a PUT body, in AGENT_PUT_OWNER_FIELDS order. A field set to null or '' counts:

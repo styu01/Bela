@@ -3304,6 +3304,7 @@ async function openMarveenDetail() {
     }
   } catch {}
   applyMarveenReadonlyMode(true)
+  applyFollowerLock(null)
 
   // Telegram tab -- without this the tab stays in the default "not connected"
   // view even though the bot is running and receiving messages.
@@ -3323,6 +3324,63 @@ async function openMarveenDetail() {
   switchAgentTab('overview')
   openModal(agentDetailOverlay)
 }
+
+// BELA 6891: config following (agent-config.json followConfigOf). The
+// follower's model, effort, plan, login, profile, team and the rest come from
+// its leader; only its name (and channel/remote bindings) are its own. The
+// controls for followed settings are disabled while the note explains why and
+// offers the one way out: turning following off. Only controls THIS function
+// disabled are re-enabled (data-follow-locked), so it never undoes a disable
+// that another rule set (main-agent read-only mode, provider rules).
+const FOLLOW_LOCKED_CONTROL_IDS = [
+  'editAgentModel', 'saveModelBtn', 'modelSuggestBtn', 'editAgentModelCustomModelId',
+  'saveAuthModeBtn', 'editAgentPlan', 'savePlanBtn', 'editAgentProfile', 'saveProfileBtn',
+  'memoryIsolationToggle', 'saveTeamBtn', 'editAgentVoiceModel', 'saveVoiceConfigBtn',
+]
+function applyFollowerLock(agent) {
+  const leaderId = agent && agent.role !== 'main' && agent.followsConfigOf ? agent.followsConfigOf : null
+  const leader = leaderId ? (agent.followsConfigOfLabel || leaderId) : null
+  const note = document.getElementById('followConfigNote')
+  if (note) note.hidden = !leader
+  if (leader) {
+    const title = document.getElementById('followConfigNoteTitle')
+    const text = document.getElementById('followConfigNoteText')
+    if (title) title.textContent = agent.followError ? t('agents.follow.broken_title', { leader }) : t('agents.follow.title', { leader })
+    if (text) text.textContent = agent.followError ? t('agents.follow.broken_text', { error: agent.followError }) : t('agents.follow.text', { leader })
+  }
+  for (const id of FOLLOW_LOCKED_CONTROL_IDS) {
+    const el = document.getElementById(id)
+    if (!el) continue
+    if (leader) {
+      if (!el.disabled) { el.disabled = true; el.dataset.followLocked = '1' }
+    } else if (el.dataset.followLocked === '1') {
+      el.disabled = false
+      delete el.dataset.followLocked
+    }
+  }
+}
+
+document.getElementById('followDetachBtn')?.addEventListener('click', async () => {
+  if (!currentAgent || !currentAgent.followsConfigOf) return
+  const name = currentAgent.name
+  if (!confirm(t('agents.follow.detach_confirm', { name: currentAgent.displayName || name, leader: currentAgent.followsConfigOfLabel || currentAgent.followsConfigOf }))) return
+  try {
+    const res = await fetch(`/api/agents/${encodeURIComponent(name)}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ followConfigOf: null }),
+    })
+    if (!res.ok) {
+      let msg = ''
+      try { const d = await res.json(); msg = d.message || d.error || '' } catch { /* keep generic */ }
+      showToast(msg || t('common.error_save'))
+      return
+    }
+    showToast(t('agents.follow.detached'))
+    loadAgents()
+    openAgentDetail(name)
+  } catch { showToast(t('common.error_save')) }
+})
 
 // `readOnly` is really "this modal is showing the MAIN agent" -- it is called
 // with true from openMarveenDetail and false from openAgentDetail, which makes
@@ -3519,10 +3577,14 @@ function renderAgents() {
         </div>
       </div>
       <div class="agent-card-footer">
-        ${agent.missingCustomProvider || agent.brokenCustomModel
+        ${agent.followError
+          ? `<span class="agent-model-badge provider-missing" title="${escapeHtml(agent.followError)}">⚠ ↪ ${escapeHtml(agent.followsConfigOf)}</span>`
+          : agent.missingCustomProvider || agent.brokenCustomModel
           ? `<span class="agent-model-badge provider-missing" title="${escapeHtml(agent.missingCustomProvider
               ? t('agents.model.provider_missing_card', { id: agent.missingCustomProvider })
               : t('agents.model.custom_model_broken', { model: agent.brokenCustomModel }))}">⚠ ${escapeHtml(modelLabel)}</span>`
+          : agent.followsConfigOf
+          ? `<span class="agent-model-badge ${escapeHtml(modelClass)}" title="${escapeHtml(t('agents.follow.card_title', { leader: agent.followsConfigOfLabel || agent.followsConfigOf }))}">↪ ${escapeHtml(modelLabel)}</span>`
           : `<span class="agent-model-badge ${escapeHtml(modelClass)}">${escapeHtml(modelLabel)}</span>`}
         ${contextPctBadgeHtml(agent.name)}
         <span class="process-indicator" title="${escapeHtml(processTip(isRunning))}"><span class="process-dot ${runDotClass}"></span>${runLabel}</span>
@@ -3783,6 +3845,9 @@ async function openAgentDetail(agentName) {
 
   // Restore editable Settings (Marveen detail flips this to read-only).
   applyMarveenReadonlyMode(false)
+  // BELA 6891: an agent that follows another agent's config shows it, and its
+  // followed settings are locked here (the API refuses them with a 409 anyway).
+  applyFollowerLock(currentAgent)
 
   // Delete button (restore visibility for normal agents)
   document.getElementById('deleteAgentBtn').style.display = ''
@@ -5168,7 +5233,13 @@ document.getElementById('saveModelBtn').addEventListener('click', async () => {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ model: newModel, customProvider: customProviderId }),
     })
-    if (!res.ok) throw new Error()
+    if (!res.ok) {
+      // BELA 6891: a follower's 409 (and other refusals) carry a reason worth showing.
+      let msg = ''
+      try { const d = await res.json(); msg = d.message || d.error || '' } catch { /* keep generic */ }
+      showToast(msg || t('common.error_save'))
+      return
+    }
     currentAgent.model = newModel
     const triggeredAt = Math.floor(Date.now() / 1000)
     document.getElementById('agentDetailModelRestarting').hidden = false
