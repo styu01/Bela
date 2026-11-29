@@ -427,6 +427,14 @@ describe('DELETE /api/agents/<leader> with followers (BELA 6917, PROGI 6909 K4)'
   })
 
   it('once following is off on every follower, the delete goes through', async () => {
+    // The fixture leader carries a remote binding; the delete handler probes a
+    // remote agent's run state over ssh. Make it a local agent first, so this
+    // test never reaches out to a host (PROGI 6920: it used to wait 8 s on an
+    // ssh timeout to "laptop").
+    const { remoteHost: _h, remoteWorkdir: _w, ...localLeader } = LEADER_CFG
+    void _h; void _w
+    write(L, localLeader)
+    expect(cfg.readAgentRemoteHost(L)).toBeNull()
     writeAgentFollowConfig(F, null)
     const r = await del(L)
     expect(r.status).toBe(200)
