@@ -60,6 +60,7 @@ import {
   describeFollowProblem,
   checkAgentFollowTarget,
   followStartRefusal,
+  listFollowersOf,
   FollowTargetError,
   FollowerConfigError,
   type AuthMode,
@@ -2471,6 +2472,21 @@ export async function tryHandleAgents(ctx: RouteContext, webDir: string): Promis
     const name = decodeURIComponent(agentMatch[1])
     const dir = agentDir(name)
     if (!existsSync(dir)) { json(res, { error: 'Agent not found' }, 404); return true }
+    // BELA 6917 (PROGI 6909 K4): deleting a leader would leave every agent that
+    // follows its config unable to start, with nobody told. Refuse, name them,
+    // and point at the way out: turn following off on each first. Before
+    // anything else in this handler, so a refused delete changes nothing.
+    const followers = listFollowersOf(name)
+    if (followers.length > 0) {
+      const labels = followers.map((f) => { try { return readAgentDisplayName(f) } catch { return f } })
+      json(res, {
+        error: 'has_followers',
+        followers,
+        message: `${readAgentDisplayName(name)} nem törölhető: ${labels.join(', ')} az ő beállításait követi. ` +
+          'Előbb kapcsold ki a követést (a követő ügynök Beállítások fülén), utána töröld.',
+      }, 409)
+      return true
+    }
     // Clear the desired run-state FIRST, before anything yields. Deleting an
     // agent is at least as strong a statement of intent as stopping one, so it
     // must clear the state the same way /stop does: without this the name

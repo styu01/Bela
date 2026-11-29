@@ -403,6 +403,48 @@ describe('PUT /api/agents/:name', () => {
   })
 })
 
+describe('DELETE /api/agents/<leader> with followers (BELA 6917, PROGI 6909 K4)', () => {
+  async function del(name: string) {
+    const req = Readable.from([]) as unknown as http.IncomingMessage
+    req.headers = {}
+    const out: { status: number; body: any } = { status: 0, body: null }
+    const res: any = { writeHead(s: number) { out.status = s; return res }, setHeader() {}, end(c?: string) { if (c) out.body = JSON.parse(c) } }
+    const p = `/api/agents/${encodeURIComponent(name)}`
+    const url = new URL(`http://127.0.0.1:3420${p}`)
+    expect(await tryHandleAgents({ req, res, path: p, method: 'DELETE', url, auth: { kind: 'session' } } as any, join(PROJECT_ROOT, 'web'))).toBe(true)
+    return out
+  }
+
+  it('a leader with followers is a 409 naming them; nothing is removed', async () => {
+    write(F2, { followConfigOf: L })
+    const r = await del(L)
+    expect(r.status).toBe(409)
+    expect(r.body.error).toBe('has_followers')
+    expect(r.body.followers.sort()).toEqual([F, F2].sort())
+    expect(r.body.message).toContain('FOLLOWER')
+    expect(existsSync(path(L))).toBe(true)
+    expect(read(L)).toEqual(LEADER_CFG)
+  })
+
+  it('once following is off on every follower, the delete goes through', async () => {
+    writeAgentFollowConfig(F, null)
+    const r = await del(L)
+    expect(r.status).toBe(200)
+    expect(existsSync(join(AGENTS_BASE_DIR, L))).toBe(false)
+    expect(cfg.readAgentModel(F)).toBe('claude-opus-5-5') // materialized before the leader went away
+  })
+
+  it('the dashboard delete button checks the answer and shows the refusal instead of "deleted"', () => {
+    const app = readFileSync(join(PROJECT_ROOT, 'web', 'app.js'), 'utf-8')
+    const i = app.indexOf("document.getElementById('deleteAgentBtn').onclick = async () => {")
+    const block = app.slice(i, app.indexOf('\n  }\n', i))
+    expect(block).toContain("const res = await fetch(`/api/agents/${encodeURIComponent(currentAgent.name)}`, { method: 'DELETE' })")
+    const notOk = block.indexOf('if (!res.ok) {')
+    expect(notOk).toBeGreaterThan(-1)
+    expect(block.indexOf('return', notOk)).toBeLessThan(block.indexOf("showToast(t('agents.toast.deleted'))"))
+  })
+})
+
 describe('watchdog reader: scripts/agent-launch-model.py', () => {
   const SCRIPT = join(PROJECT_ROOT, 'scripts', 'agent-launch-model.py')
   let root: string

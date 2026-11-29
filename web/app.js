@@ -3857,7 +3857,15 @@ async function openAgentDetail(agentName) {
   document.getElementById('deleteAgentBtn').onclick = async () => {
     if (!confirm(t('agents.confirm.delete', { name: currentAgent.name }))) return
     try {
-      await fetch(`/api/agents/${encodeURIComponent(currentAgent.name)}`, { method: 'DELETE' })
+      const res = await fetch(`/api/agents/${encodeURIComponent(currentAgent.name)}`, { method: 'DELETE' })
+      // BELA 6917: the answer used to be ignored, so a refused delete (e.g. a
+      // leader other agents still follow: 409 has_followers) said "deleted".
+      if (!res.ok) {
+        let msg = ''
+        try { const d = await res.json(); msg = d.message || d.error || '' } catch { /* keep generic */ }
+        showToast(msg || t('common.error_delete'))
+        return
+      }
       closeModal(agentDetailOverlay)
       showToast(t('agents.toast.deleted'))
       loadAgents()
