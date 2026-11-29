@@ -27,7 +27,12 @@ import os
 import re
 import sys
 
-# Mirrors FOLLOW_LEADER_NAME_RE in src/web/agent-config.ts.
+# Mirrors FOLLOW_LEADER_NAME_RE in src/web/agent-config.ts. The TS resolver
+# also refuses the main agent by id and a leader under an install marker; this
+# reader has neither check. The main agent has no agents/<id>/agent-config.json,
+# so it lands on rc 3 here too; a half-installed package leader would be
+# followed here but refused there (the dashboard start then still refuses the
+# agent, only this fallback respawn would not). Not reachable in practice.
 LEADER_NAME_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$')
 BROKEN = 3
 

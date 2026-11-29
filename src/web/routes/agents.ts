@@ -58,6 +58,8 @@ import {
   readAgentFollowTarget,
   writeAgentFollowConfig,
   describeFollowProblem,
+  checkAgentFollowTarget,
+  followStartRefusal,
   FollowTargetError,
   FollowerConfigError,
   type AuthMode,
@@ -1197,6 +1199,7 @@ export async function tryHandleAgents(ctx: RouteContext, webDir: string): Promis
       }, null, 2))
       let gcRestarted = false
       let gcWasRunning = false
+      let gcRestartRefused: string | null = null
       if (isMain) {
         const r = hardRestartMarveenChannels()
         gcRestarted = r.ok
@@ -1205,7 +1208,11 @@ export async function tryHandleAgents(ctx: RouteContext, webDir: string): Promis
         writeAgentChannelProvider(name, provider)
         setAgentEnabledPlugins(name, provider)
         gcWasRunning = isAgentRunning(name)
-        if (gcWasRunning) {
+        // PROGI 6909 K2: a follower whose follow link is broken would be stopped
+        // here and then refused by startAgentProcess -- left down. Do not stop it.
+        gcRestartRefused = gcWasRunning ? followStartRefusal(name) : null
+        if (gcRestartRefused) logger.error({ name, refusal: gcRestartRefused }, 'channel setup: restart skipped, the follow link is broken (agent left running)')
+        if (gcWasRunning && !gcRestartRefused) {
           const stopRes = await stopAgentProcess(name)
           if (stopRes.ok) {
             await delay(2000)
@@ -1219,7 +1226,7 @@ export async function tryHandleAgents(ctx: RouteContext, webDir: string): Promis
           }
         }
       }
-      json(res, { ok: true, botName: 'Google Chat', restarted: gcRestarted, wasRunning: gcWasRunning })
+      json(res, { ok: true, botName: 'Google Chat', restarted: gcRestarted, wasRunning: gcWasRunning, ...(gcRestartRefused ? { restartRefused: gcRestartRefused } : {}) })
       return true
     }
 
@@ -1299,6 +1306,7 @@ export async function tryHandleAgents(ctx: RouteContext, webDir: string): Promis
     // marveen-channels helper instead of the agent process lifecycle.
     let restarted = false
     let wasRunning = false
+    let restartRefused: string | null = null
     if (isMain) {
       const r = hardRestartMarveenChannels()
       restarted = r.ok
@@ -1308,7 +1316,10 @@ export async function tryHandleAgents(ctx: RouteContext, webDir: string): Promis
       setAgentEnabledPlugins(name, provider)
       if (provider === 'telegram') sendWelcomeMessage(name, botToken.trim()).catch(() => {})
       wasRunning = isAgentRunning(name)
-      if (wasRunning) {
+      // PROGI 6909 K2: same as the Google Chat branch above.
+      restartRefused = wasRunning ? followStartRefusal(name) : null
+      if (restartRefused) logger.error({ name, refusal: restartRefused }, 'channel setup: restart skipped, the follow link is broken (agent left running)')
+      if (wasRunning && !restartRefused) {
         const stopRes = await stopAgentProcess(name)
         if (stopRes.ok) {
           await delay(2000)
@@ -1321,7 +1332,7 @@ export async function tryHandleAgents(ctx: RouteContext, webDir: string): Promis
       }
     }
 
-    json(res, { ok: true, botName: validation.botName, restarted, wasRunning })
+    json(res, { ok: true, botName: validation.botName, restarted, wasRunning, ...(restartRefused ? { restartRefused } : {}) })
     return true
   }
 
@@ -2265,62 +2276,141 @@ export async function tryHandleAgents(ctx: RouteContext, webDir: string): Promis
       return true
     }
 
-    // BELA 6891: config following. Runs before the first write below.
+    // BELA 6891: config following. Decided here, written after the checks
+    // below and before the first write of this handler.
     //  - followConfigOf: "<leader>" turns following on. It cannot ride along
     //    with a followed field (model, plan, ...): those would be thrown away
     //    by the very same request, which is the silent loss this guards against.
     //  - followConfigOf: null (or '') turns it off, writing the current
-    //    effective config into this agent's own file first, so the rest of the
-    //    body then applies to an ordinary agent. If a later check in this
-    //    handler refuses the body, the agent stays unfollowed on that
-    //    materialized config: its effective settings are unchanged either way.
+    //    effective config into this agent's own file, so the rest of the body
+    //    then applies to an ordinary agent.
     //  - Without followConfigOf, a followed field on a follower is a 409: the
     //    change belongs on the leader, and writing it here would either be
     //    ignored or quietly break the link.
-    {
-      const followedFields = agentPutFollowedFields(data as Record<string, unknown>)
-      if (data.followConfigOf !== undefined) {
-        if (data.followConfigOf !== null && typeof data.followConfigOf !== 'string') {
-          json(res, { error: 'followConfigOf must be an agent id, or null to stop following' }, 400)
+    const followedFields = agentPutFollowedFields(data as Record<string, unknown>)
+    let followAction: { kind: 'attach'; target: string } | { kind: 'detach' } | null = null
+    if (data.followConfigOf !== undefined) {
+      if (data.followConfigOf !== null && typeof data.followConfigOf !== 'string') {
+        json(res, { error: 'followConfigOf must be an agent id, or null to stop following' }, 400)
+        return true
+      }
+      const target = typeof data.followConfigOf === 'string' ? data.followConfigOf.trim() : ''
+      if (target) {
+        if (followedFields.length > 0) {
+          json(res, {
+            error: `followConfigOf cannot be set together with ${followedFields.join(', ')}: a follower takes those from ${target}.`,
+            fields: followedFields,
+          }, 400)
           return true
         }
-        const target = typeof data.followConfigOf === 'string' ? data.followConfigOf.trim() : ''
-        if (target) {
-          if (followedFields.length > 0) {
-            json(res, {
-              error: `followConfigOf cannot be set together with ${followedFields.join(', ')}: a follower takes those from ${target}.`,
-              fields: followedFields,
-            }, 400)
-            return true
-          }
-          try {
-            const r = writeAgentFollowConfig(name, target)
-            logger.info({ name, leader: target, droppedFields: r.droppedFields }, 'agent now follows another agent\'s config')
-          } catch (err) {
-            if (err instanceof FollowTargetError) {
-              json(res, { error: err.message, problem: err.problem }, 409)
-              return true
-            }
-            throw err
-          }
-        } else {
-          const before = readAgentFollowTarget(name)
-          writeAgentFollowConfig(name, null)
-          if (before) logger.info({ name, leader: before }, 'agent stopped following another agent\'s config (effective config written to its own file)')
+        const problem = checkAgentFollowTarget(name, target)
+        if (problem) {
+          json(res, { error: describeFollowProblem(name, target, problem), problem }, 409)
+          return true
         }
-      } else if (followedFields.length > 0) {
-        const leader = readAgentFollowTarget(name)
-        if (leader) {
-          json(res, {
-            error: 'follows_config',
-            followsConfigOf: leader,
-            fields: followedFields,
-            message: `${readAgentDisplayName(name)} a(z) ${readAgentDisplayName(leader)} beállításait követi (${followedFields.join(', ')}). ` +
-              `Ezt ${readAgentDisplayName(leader)} beállításainál módosítsd, vagy előbb kapcsold ki a követést.`,
-          }, 409)
+        followAction = { kind: 'attach', target }
+      } else {
+        followAction = { kind: 'detach' }
+      }
+    } else if (followedFields.length > 0) {
+      const leader = readAgentFollowTarget(name)
+      if (leader) {
+        json(res, {
+          error: 'follows_config',
+          followsConfigOf: leader,
+          fields: followedFields,
+          message: `${readAgentDisplayName(name)} a(z) ${readAgentDisplayName(leader)} beállításait követi (${followedFields.join(', ')}). ` +
+            `Ezt ${readAgentDisplayName(leader)} beállításainál módosítsd, vagy előbb kapcsold ki a követést.`,
+        }, 409)
+        return true
+      }
+    }
+
+    // The value checks of the fields written below, all BEFORE the first write
+    // (PROGI 6909 K3). They used to sit next to their writes, so a refusal
+    // left the earlier fields of the same body on disk -- and with
+    // {"followConfigOf": null, "claudePlan": "nope"} the caller got a 400
+    // while following had already been turned off, a silent state change.
+    // Now a refused body writes nothing at all.
+    if (data.model !== undefined) {
+      const cliGate = await refuseIfCliCannotLaunch(String(data.model))
+      if (cliGate) { json(res, cliGate, 422); return true }
+      // When a custom provider is being set (either in this same request or
+      // already persisted), validate the model id to prevent apostrophe/shell
+      // metacharacter breakout from the single-quoted `'${model}'` in the
+      // agent launch command. Same allowlist as everywhere else (MODEL_ID_RE,
+      // model-id.ts) -- a narrower ad-hoc regex here used to 400 the `[1m]`
+      // 1M-context suffix for custom-provider agents even though it is the
+      // install's own default model shape. (A follower never gets here with a
+      // model unless this body turns following off, and then its effective
+      // provider is the one the detach writes, which readAgentCustomProvider
+      // already returns.)
+      const incomingProvider = data.customProvider !== undefined ? (data.customProvider || null) : readAgentCustomProvider(name)
+      if (incomingProvider) {
+        if (!isValidModelId(data.model)) {
+          json(res, { error: new InvalidModelIdError(data.model).message }, 400)
           return true
         }
       }
+    }
+    // Card c755f4b2 Block B: optional generic capability tier. An unknown id
+    // is a 400, never a persisted value -- storing one would leave the UI
+    // showing a profile while resolution silently fell back to the install
+    // default, i.e. a model change nobody asked for. Empty string clears it.
+    if (data.modelProfile !== undefined && data.modelProfile !== '' && data.modelProfile !== null) {
+      if (isModelProfileId(data.modelProfile)) {
+        const mapState = readModelProfileMap()
+        if (!mapState) {
+          json(res, { error: 'No model-profile map is provisioned on this deployment; a modelProfile cannot be honoured yet.' }, 400)
+          return true
+        }
+        if (!mapState.ok) {
+          json(res, { error: `Model-profile map is unusable: ${mapState.error}` }, 400)
+          return true
+        }
+      } else {
+        json(res, { error: `modelProfile must be one of ${MODEL_PROFILE_IDS.join('|')}` }, 400)
+        return true
+      }
+    }
+    // Named Claude plan id. Empty string clears it (-> raw claudeConfigDir /
+    // default). A non-empty id MUST exist in the registry, otherwise the
+    // dashboard would show the agent as plan-assigned while launch silently
+    // falls back to a different login (state/launch drift). Reject unknown ids
+    // rather than persist them.
+    if (data.claudePlan !== undefined) {
+      // The main agent's Claude login comes up via channels.sh (hardcoded
+      // CLAUDE_CONFIG_DIR), not this per-agent path, so a plan set here would be
+      // a silent no-op at launch. Reject loudly rather than mislead the UI.
+      if (name === MAIN_AGENT_ID) {
+        json(res, { error: 'main agent plan is managed via channels.sh, not settable here' }, 400)
+        return true
+      }
+      const planId = data.claudePlan.trim()
+      if (planId && !readClaudePlans().some(p => p.id === planId)) {
+        json(res, { error: `Ismeretlen Claude plan id: ${planId}` }, 400)
+        return true
+      }
+    }
+
+    // The follow switch: the first write of this handler.
+    let followResult: { followsConfigOf: string | null; droppedFields: string[] } | null = null
+    if (followAction?.kind === 'attach') {
+      try {
+        followResult = writeAgentFollowConfig(name, followAction.target)
+        logger.info({ name, leader: followAction.target, droppedFields: followResult.droppedFields }, 'agent now follows another agent\'s config')
+      } catch (err) {
+        // The check above passed; this is only reachable if a leader changed in between.
+        if (err instanceof FollowTargetError) {
+          json(res, { error: err.message, problem: err.problem }, 409)
+          return true
+        }
+        throw err
+      }
+    } else if (followAction?.kind === 'detach') {
+      const before = readAgentFollowTarget(name)
+      followResult = writeAgentFollowConfig(name, null)
+      if (before) logger.info({ name, leader: before }, 'agent stopped following another agent\'s config (effective config written to its own file)')
     }
 
     if (data.memoryIsolation !== undefined) {
@@ -2352,47 +2442,10 @@ export async function tryHandleAgents(ctx: RouteContext, webDir: string): Promis
     }
     if (data.soulMd !== undefined) atomicWriteFileSync(join(agentDir(name), 'SOUL.md'), data.soulMd)
     if (data.mcpJson !== undefined) atomicWriteFileSync(join(agentDir(name), '.mcp.json'), data.mcpJson)
-    if (data.model !== undefined) {
-      const cliGate = await refuseIfCliCannotLaunch(String(data.model))
-      if (cliGate) { json(res, cliGate, 422); return true }
-      // When a custom provider is being set (either in this same request or
-      // already persisted), validate the model id to prevent apostrophe/shell
-      // metacharacter breakout from the single-quoted `'${model}'` in the
-      // agent launch command. Same allowlist as everywhere else (MODEL_ID_RE,
-      // model-id.ts) -- a narrower ad-hoc regex here used to 400 the `[1m]`
-      // 1M-context suffix for custom-provider agents even though it is the
-      // install's own default model shape.
-      const incomingProvider = data.customProvider !== undefined ? (data.customProvider || null) : readAgentCustomProvider(name)
-      if (incomingProvider) {
-        if (!isValidModelId(data.model)) {
-          json(res, { error: new InvalidModelIdError(data.model).message }, 400)
-          return true
-        }
-      }
-      writeAgentModel(name, data.model)
-    }
-    // Card c755f4b2 Block B: optional generic capability tier. An unknown id
-    // is a 400, never a persisted value -- storing one would leave the UI
-    // showing a profile while resolution silently fell back to the install
-    // default, i.e. a model change nobody asked for. Empty string clears it.
+    // Values checked above, before the first write (PROGI 6909 K3).
+    if (data.model !== undefined) writeAgentModel(name, data.model)
     if (data.modelProfile !== undefined) {
-      if (data.modelProfile === '' || data.modelProfile === null) {
-        writeAgentModelProfile(name, null)
-      } else if (isModelProfileId(data.modelProfile)) {
-        const mapState = readModelProfileMap()
-        if (!mapState) {
-          json(res, { error: 'No model-profile map is provisioned on this deployment; a modelProfile cannot be honoured yet.' }, 400)
-          return true
-        }
-        if (!mapState.ok) {
-          json(res, { error: `Model-profile map is unusable: ${mapState.error}` }, 400)
-          return true
-        }
-        writeAgentModelProfile(name, data.modelProfile)
-      } else {
-        json(res, { error: `modelProfile must be one of ${MODEL_PROFILE_IDS.join('|')}` }, 400)
-        return true
-      }
+      writeAgentModelProfile(name, data.modelProfile === '' || data.modelProfile === null ? null : data.modelProfile)
     }
     if (data.customProvider !== undefined) {
       writeAgentCustomProvider(name, data.customProvider || null)
@@ -2406,27 +2459,11 @@ export async function tryHandleAgents(ctx: RouteContext, webDir: string): Promis
         deleteSecret(`agent-${name}-api-key`)
       }
     }
-    // Named Claude plan id. Empty string clears it (-> raw claudeConfigDir /
-    // default). A non-empty id MUST exist in the registry, otherwise the
-    // dashboard would show the agent as plan-assigned while launch silently
-    // falls back to a different login (state/launch drift). Reject unknown ids
-    // rather than persist them.
-    if (data.claudePlan !== undefined) {
-      // The main agent's Claude login comes up via channels.sh (hardcoded
-      // CLAUDE_CONFIG_DIR), not this per-agent path, so a plan set here would be
-      // a silent no-op at launch. Reject loudly rather than mislead the UI.
-      if (name === MAIN_AGENT_ID) {
-        json(res, { error: 'main agent plan is managed via channels.sh, not settable here' }, 400)
-        return true
-      }
-      const planId = data.claudePlan.trim()
-      if (planId && !readClaudePlans().some(p => p.id === planId)) {
-        json(res, { error: `Ismeretlen Claude plan id: ${planId}` }, 400)
-        return true
-      }
-      writeAgentClaudePlan(name, planId)
-    }
-    json(res, { ok: true })
+    // Checked above, before the first write (PROGI 6909 K3).
+    if (data.claudePlan !== undefined) writeAgentClaudePlan(name, data.claudePlan.trim())
+    // PROGI 6909 M5: a follow switch reports what it did (droppedFields: the
+    // own settings that stopped mattering when following was turned on).
+    json(res, followResult ? { ok: true, followsConfigOf: followResult.followsConfigOf, droppedFields: followResult.droppedFields } : { ok: true })
     return true
   }
 

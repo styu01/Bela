@@ -178,7 +178,16 @@ async function checkAgent(name: string, nowMs: number, revertAfterMs: number, ch
   if (leader) {
     if (!followerSkipLogged.has(name)) {
       followerSkipLogged.add(name)
-      logger.info({ name, leader, action: action.kind }, 'model-fallback: agent follows another agent\'s config, not swapping its model')
+      // PROGI 6909 K5: when the leader is not running, nobody swaps the model
+      // and the follower stays on the limit screen (before following existed
+      // it would have stepped down itself). Accepted trade-off (the follower
+      // must run on its leader's model), but said out loud as a warning.
+      const leaderRunning = agentRunState(leader) === 'running'
+      if (action.kind === 'downgrade' && !leaderRunning) {
+        logger.warn({ name, leader, action: action.kind }, `model-fallback: ${name} is at a usage limit but follows ${leader}'s config and ${leader} is not running -- no model swap for either; change ${leader}'s model or stop following to let the fallback act`)
+      } else {
+        logger.info({ name, leader, action: action.kind, leaderRunning }, 'model-fallback: agent follows another agent\'s config, not swapping its model')
+      }
     }
     return
   }

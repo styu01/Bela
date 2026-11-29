@@ -103,6 +103,12 @@ export function resolveModelId(raw: string): string {
 // followProblem, and the start path refuses to launch (followStartRefusal), so
 // a follower never silently runs on a stale or default configuration.
 //
+// claudeConfigDir and claudePlan follow too (BELA 6893: an account switch on
+// the leader moves the follower with it). Should a leader ever get an
+// agent-OWN config dir, the follower shares that CLAUDE_CONFIG_DIR as well
+// (one .claude.json, settings and auto-memory for both) -- no agent has such a
+// field today; keep it in mind before giving a leader one (PROGI 6909 M3).
+//
 // Writes: every config writer below refuses a follower (FollowerConfigError),
 // except the writers of local fields. The only way to change a follower's
 // followed settings is to change its leader, or to turn following off
@@ -286,6 +292,20 @@ export function assertNotFollower(name: string): void {
   if (leader) throw new FollowerConfigError(name, leader)
 }
 
+/**
+ * Could `name` start following `leader` right now? The problem, or null.
+ * Read-only: callers check this before their first write and only then call
+ * writeAgentFollowConfig (which checks again).
+ */
+export function checkAgentFollowTarget(name: string, leader: string): FollowProblem | null {
+  if (name === MAIN_AGENT_ID) return 'leader_is_main'
+  const target = leader.trim()
+  const check = checkFollowTarget(name, target)
+  if (!check.ok) return check.problem
+  if (listFollowersOf(name).length > 0) return 'has_followers'
+  return null
+}
+
 export interface FollowWriteResult {
   followsConfigOf: string | null
   /** Own fields that stopped mattering when the link was made (they were overridden by the leader's). */
@@ -314,9 +334,8 @@ export function writeAgentFollowConfig(name: string, leader: string | null): Fol
     return { followsConfigOf: null, droppedFields: [] }
   }
   const target = leader.trim()
-  const check = checkFollowTarget(name, target)
-  if (!check.ok) throw new FollowTargetError(name, target, check.problem)
-  if (listFollowersOf(name).length > 0) throw new FollowTargetError(name, target, 'has_followers')
+  const problem = checkAgentFollowTarget(name, target)
+  if (problem) throw new FollowTargetError(name, target, problem)
   const own = readOwnAgentConfig(name)
   const kept = pickFields(own, FOLLOWER_LOCAL_FIELDS.filter((f) => f !== FOLLOW_CONFIG_FIELD))
   const droppedFields = Object.keys(own).filter((k) => !FOLLOWER_LOCAL_FIELDS.includes(k))

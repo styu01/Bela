@@ -359,6 +359,34 @@ describe('PUT /api/agents/:name', () => {
     expect(read(P)).toEqual({ followConfigOf: L, displayName: 'PLAIN' })
   })
 
+  it('turning following on reports the dropped own fields (PROGI 6909 M5)', async () => {
+    const r = await put(P, { followConfigOf: L })
+    expect(r.status).toBe(200)
+    expect(r.body).toEqual({ ok: true, followsConfigOf: L, droppedFields: expect.arrayContaining(['model', 'effortLevel']) })
+  })
+
+  it('a refused value check writes nothing: following stays on (PROGI 6909 K3)', async () => {
+    const before = raw(F)
+    for (const body of [
+      { followConfigOf: null, claudePlan: 'tfollow-no-such-plan' },
+      { followConfigOf: null, modelProfile: 'not-a-profile' },
+    ]) {
+      const r = await put(F, body)
+      expect(r.status).toBe(400)
+      expect(raw(F)).toBe(before)
+    }
+  })
+
+  it('a refused value check no longer leaves earlier fields of the body on disk (PROGI 6909 K3)', async () => {
+    const md = join(AGENTS_BASE_DIR, P, 'CLAUDE.md')
+    writeFileSync(md, '# original\n')
+    const before = raw(P)
+    const r = await put(P, { claudeMd: '# changed\n', memoryIsolation: true, claudePlan: 'tfollow-no-such-plan' })
+    expect(r.status).toBe(400)
+    expect(readFileSync(md, 'utf-8')).toBe('# original\n')
+    expect(raw(P)).toBe(before)
+  })
+
   it('a broken target is a 409 with the problem; a non-string is a 400', async () => {
     let r = await put(P, { followConfigOf: F })
     expect(r.status).toBe(409)
@@ -426,6 +454,61 @@ describe('watchdog reader: scripts/agent-launch-model.py', () => {
   })
 })
 
+describe('single-agent bundle export ships the effective config (PROGI 6909 M2)', () => {
+  it('a follower exports as an ordinary agent configured as it ran here', async () => {
+    const { stageAgentForExport } = await import('../web/agent-bundle.js')
+    const stage = mkdtempSync(join(tmpdir(), 'follow-bundle-'))
+    try {
+      stageAgentForExport(F, join(stage, 'agent'), false)
+      const shipped = JSON.parse(readFileSync(join(stage, 'agent', 'agent-config.json'), 'utf-8'))
+      expect(shipped.followConfigOf).toBeUndefined()
+      expect(shipped).toMatchObject({ model: 'claude-opus-5-5', effortLevel: 'high', displayName: 'FOLLOWER' })
+      expect(shipped.channelProvider).toBeUndefined()
+      expect(read(F)).toEqual({ followConfigOf: L, displayName: 'FOLLOWER' }) // the source is untouched
+      // a plain agent ships its file byte-for-byte
+      stageAgentForExport(P, join(stage, 'plain'), false)
+      expect(readFileSync(join(stage, 'plain', 'agent-config.json'), 'utf-8')).toBe(raw(P))
+    } finally {
+      rmSync(stage, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('applyFollowerLock re-enables only what it disabled (PROGI 6909 K1)', () => {
+  const app = readFileSync(join(PROJECT_ROOT, 'web', 'app.js'), 'utf-8')
+  const between = (s: string, a: string, b: string) => { const i = s.indexOf(a); const j = s.indexOf(b, i + a.length); return i < 0 || j < 0 ? '' : s.slice(i, j) }
+  const code = between(app, 'const FOLLOW_LOCKED_CONTROL_IDS = [', "\ndocument.getElementById('followDetachBtn')")
+
+  it('opening the main agent after a follower leaves the main agent\'s read-only controls disabled', () => {
+    expect(code).not.toBe('')
+    const els: Record<string, any> = {}
+    const document = { getElementById: (id: string) => (els[id] ??= { id, disabled: false, hidden: false, textContent: '', dataset: {} as Record<string, string> }) }
+    const t = (k: string) => k
+    // eslint-disable-next-line no-new-func
+    const applyFollowerLock = new Function('document', 't', code + '\nreturn applyFollowerLock')(document, t)
+    const readOnly = (on: boolean) => { for (const id of ['editAgentModel', 'saveModelBtn']) document.getElementById(id).disabled = on }
+    // openAgentDetail(follower): readonly(false), then lock
+    readOnly(false); applyFollowerLock({ role: 'member', followsConfigOf: 'okoska' })
+    expect(els.editAgentModel.disabled).toBe(true)
+    // openMarveenDetail: the order the source uses
+    const marveen = between(app, 'function openMarveenDetail', '\n}\n')
+    // the call lines themselves (the comment above them names the function too)
+    const unlockAt = marveen.indexOf('\n  applyFollowerLock(null)\n')
+    const readOnlyAt = marveen.indexOf('\n  applyMarveenReadonlyMode(true)\n')
+    expect(unlockAt).toBeGreaterThan(-1)
+    expect(readOnlyAt).toBeGreaterThan(-1)
+    const unlockFirst = unlockAt < readOnlyAt
+    expect(unlockFirst).toBe(true)
+    applyFollowerLock(null); readOnly(true)
+    expect(els.editAgentModel.disabled).toBe(true)
+    expect(els.saveModelBtn.disabled).toBe(true)
+    // a plain agent afterwards: readonly(false) enables, nothing stays locked
+    readOnly(false); applyFollowerLock({ role: 'member', followsConfigOf: null })
+    expect(els.editAgentModel.disabled).toBe(false)
+    expect(els.editAgentModel.dataset.followLocked).toBeUndefined()
+  })
+})
+
 describe('structural wiring', () => {
   const src = (p: string) => readFileSync(join(PROJECT_ROOT, 'src', ...p.split('/')), 'utf-8')
   const between = (s: string, a: string, b: string) => { const i = s.indexOf(a); const j = s.indexOf(b, i + a.length); return i < 0 || j < 0 ? '' : s.slice(i, j) }
@@ -444,6 +527,28 @@ describe('structural wiring', () => {
     const refusal = restart.indexOf('followStartRefusal(name)')
     expect(refusal).toBeGreaterThan(-1)
     expect(refusal).toBeLessThan(restart.indexOf('await stopAgentProcess(name)'))
+  })
+
+  it('stop->start paths outside restartAgentProcess refuse a broken link before the stop (PROGI 6909 K2)', () => {
+    const mon = src('web/channel-monitor.ts')
+    const cm = mon.indexOf("'Agent channel plugin down -- auto-restarting'")
+    const cmRefusal = mon.lastIndexOf('const followRefusal = followStartRefusal(t.agentName!)', cm)
+    expect(cmRefusal).toBeGreaterThan(-1)
+    expect(cmRefusal).toBeLessThan(mon.indexOf('await stopAgentProcess(t.agentName!)', cmRefusal))
+    const route = src('web/routes/agents.ts')
+    for (const [refuse, stop] of [
+      ['gcRestartRefused = gcWasRunning ? followStartRefusal(name) : null', "if (gcWasRunning && !gcRestartRefused) {\n          const stopRes = await stopAgentProcess(name)"],
+      ['restartRefused = wasRunning ? followStartRefusal(name) : null', "if (wasRunning && !restartRefused) {\n        const stopRes = await stopAgentProcess(name)"],
+    ]) {
+      const a = route.indexOf(refuse)
+      expect(a, refuse).toBeGreaterThan(-1)
+      expect(route.indexOf(stop, a), stop).toBeGreaterThan(a)
+    }
+  })
+
+  it('model fallback warns when a follower is at a limit and its leader is not running (PROGI 6909 K5)', () => {
+    const check = between(src('web/model-fallback-runner.ts'), 'async function checkAgent(', '\n}\n')
+    expect(check).toMatch(/if \(action\.kind === 'downgrade' && !leaderRunning\) \{\s*logger\.warn/)
   })
 
   it('model fallback leaves a follower alone before it writes any model', () => {

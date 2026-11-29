@@ -12,7 +12,7 @@ import {
 import { join, basename } from 'node:path'
 import { tmpdir } from 'node:os'
 import { execFileSync } from 'node:child_process'
-import { agentDir } from './agent-config.js'
+import { agentDir, resolveAgentConfig, FOLLOW_CONFIG_FIELD } from './agent-config.js'
 import { sanitizeAgentName } from './sanitize.js'
 import { atomicWriteFileSync } from './atomic-write.js'
 import { PACKAGE_AGENT_EXPORT_REFUSAL, isPackageAgentDir } from './agent-package/marker.js'
@@ -157,7 +157,20 @@ export function stageAgentForExport(
   stageAgentDir: string,
   includeSecrets: boolean,
 ): string[] {
-  return stageAgentDirForExport(agentDir(name), stageAgentDir, includeSecrets)
+  const staged = stageAgentDirForExport(agentDir(name), stageAgentDir, includeSecrets)
+  // PROGI 6909 M2 (BELA 6891): a single-agent bundle travels alone, so a
+  // follower's raw {"followConfigOf": ...} would make the imported copy follow
+  // whatever agent happens to carry that name on the target (or fail closed
+  // there). Ship the EFFECTIVE config instead: the import is then an ordinary
+  // agent configured exactly as the follower ran here. (A whole-fleet transfer
+  // carries the leader too and keeps the link: fleet-transfer.ts copies raw.)
+  const resolved = resolveAgentConfig(name)
+  if (resolved.followsConfigOf && staged.includes('agent-config.json')) {
+    const { [FOLLOW_CONFIG_FIELD]: _link, ...effective } = resolved.config
+    void _link
+    atomicWriteFileSync(join(stageAgentDir, 'agent-config.json'), JSON.stringify(effective, null, 2))
+  }
+  return staged
 }
 
 // Build a .tar.gz bundle of agent <name> at <outPath>. Returns the manifest

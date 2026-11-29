@@ -8,7 +8,7 @@ import { WEB_PORT } from '../config.js'
 import { logger } from '../logger.js'
 import { MAIN_AGENT_ID, SERVICE_ID, BOT_NAME, CHANNEL_PROVIDER, PROJECT_ROOT, RESPAWN_ENABLED } from '../config.js'
 import { DISTRIBUTION_DEFAULT_AGENT_MODEL } from '../config-registry.js'
-import { agentDir, listAgentNames, readAgentChannelProvider } from './agent-config.js'
+import { agentDir, listAgentNames, readAgentChannelProvider, followStartRefusal } from './agent-config.js'
 import { listKanbanCards } from '../db.js'
 import { buildRecoveryBrief, parseGitStatusShort, type RecoveryFacts } from './restart-recovery-brief.js'
 import {
@@ -122,6 +122,8 @@ export function isWithinRestartGrace(name: string, nowMs: number = Date.now()): 
 // and drowned the log). First detection warns; repeats drop to debug. Cleared
 // when a token appears so a later un-bind is announced again.
 const agentNoTokenWarned: Set<string> = new Set()
+// Followers with a broken follow link already told (once per episode) that the channel-down restart skips them.
+const agentFollowRefusalWarned: Set<string> = new Set()
 // Sessions whose busy-deferral cap has already been reported to the operator, so
 // the alert fires once per down-spell instead of every sweep. Cleared when the
 // plugin recovers (or when the agent is restarted after it goes idle).
@@ -2540,6 +2542,18 @@ export function startChannelPluginMonitor(): NodeJS.Timeout | null {
           logger.debug({ agent: t.agentName }, 'Channel-down restart staggered -- deferring to avoid simultaneous cold-boot race')
           continue
         }
+        // PROGI 6909 K2: a follower whose follow link is broken would be stopped
+        // below and then refused by startAgentProcess -- left down for good. Do
+        // not stop it; say why once per episode (this sweep repeats).
+        const followRefusal = followStartRefusal(t.agentName!)
+        if (followRefusal) {
+          if (!agentFollowRefusalWarned.has(t.agentName!)) {
+            agentFollowRefusalWarned.add(t.agentName!)
+            logger.error({ agent: t.agentName, refusal: followRefusal }, 'Agent channel plugin down, but its config follow link is broken -- not restarting (it would not start again)')
+          }
+          continue
+        }
+        agentFollowRefusalWarned.delete(t.agentName!)
         logger.warn({ agent: t.agentName, provider: t.provider, failures }, 'Agent channel plugin down -- auto-restarting')
         // Codex review follow-up (2026-09-10): this cascade does its own
         // stop+delay(8s)+start instead of going through restartAgentProcess,

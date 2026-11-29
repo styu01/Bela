@@ -3303,8 +3303,11 @@ async function openMarveenDetail() {
       document.getElementById('editMcpJson').value = mFull.mcpJson || ''
     }
   } catch {}
-  applyMarveenReadonlyMode(true)
+  // Unlock first (PROGI 6909 K1): applyFollowerLock(null) re-enables the
+  // controls it locked for a follower opened before, so it must run BEFORE the
+  // main agent's read-only mode disables them, not after it.
   applyFollowerLock(null)
+  applyMarveenReadonlyMode(true)
 
   // Telegram tab -- without this the tab stays in the default "not connected"
   // view even though the bot is running and receiving messages.
