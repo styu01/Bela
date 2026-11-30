@@ -801,6 +801,9 @@ async function runWorkerAttempt(ctx: WorkerCtx, message: string, timeoutMs: numb
   // deliver; on a wedged holder we fail open past the budget, logged.
   const sendRes = await withSessionSendLock(ctx.session, null, 'deliver', async () => {
     await clearWorkerContext(ctx)
+    // No resume-delivery-hold check here, on purpose (KISPROGI 7350 L3): a
+    // worker session is never an agent-<name> session the context guard
+    // restarts, so no guard resume can be owed to it (resume-delivery-hold.ts).
     await sendPromptToSession(ctx.session, buildWorkerPrompt(message, outPath, donePath), null, { lockMode: 'held' })
   })
   if (sendRes.failedOpen) {

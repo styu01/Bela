@@ -42,6 +42,7 @@ import { provisionMemoryBoundaryDir } from './memory-boundary.js'
 import { renameSharedCredentialsIfSafe } from './claude-credentials-guard.js'
 import { atomicWriteFileSync } from './atomic-write.js'
 import { withSessionSendLock, tryAcquireSessionSendLane, type SendLockMode } from './session-send-lock.js'
+import { markIdentitySetupPending, markIdentitySetupDone } from './identity-setup-state.js'
 import {
   buildTmuxInvocation,
   buildSshExec,
@@ -2687,6 +2688,10 @@ const IDENTITY_SEND_DELAY_MS = 5000
 // main session without its identity after auto-recovery. Fire-and-forget; all
 // errors are swallowed/logged so a missed setup never tears down the caller.
 export async function scheduleIdentitySetup(session: string, displayName: string, host: string | null = null): Promise<void> {
+  // Deterministic "setup in flight" signal for whoever must not type into the
+  // pane at the same moment (the context guard's first resume -- KISPROGI 7350
+  // L2). Cleared in the inner finally; bounded by IDENTITY_SETUP_MAX_MS anyway.
+  const identityToken = markIdentitySetupPending(session)
   setTimeout(() => {
     void (async () => {
       try {
@@ -2706,6 +2711,8 @@ export async function scheduleIdentitySetup(session: string, displayName: string
             logger.info({ session, displayName }, 'Set session /name')
           } catch (err) {
             logger.warn({ err, session, displayName }, 'Failed to set session /name')
+          } finally {
+            markIdentitySetupDone(session, identityToken)
           }
         })()
       }, IDENTITY_SEND_DELAY_MS)

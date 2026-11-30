@@ -296,6 +296,27 @@ describe('context-restart-gate wake nudge delivery', () => {
     expect(readGateRunState('wake-c').pendingWakeAt).toBeNull()
   })
 
+  // KISPROGI 7350 L3 / BELA 7351: a guard restart's resume goes first; the
+  // wake owed from an earlier /clear waits behind its delivery hold.
+  it('a resume delivery hold defers the wake and keeps the debt; it goes out once the hold is gone', async () => {
+    const { holdDeliveriesForResume, releaseResumeDeliveryHold } = await import('../web/resume-delivery-hold.js')
+    const t0 = Date.now()
+    owe('wake-hold', t0)
+    const at = t0 + WAKE_DELAY_MS + 1
+    holdDeliveriesForResume('wake-hold', at + 60_000, at)
+    try {
+      await deliverPendingWake('wake-hold', 'agent-wake-hold', at)
+      expect(sendPromptToSession).not.toHaveBeenCalled()
+      expect(readGateRunState('wake-hold').pendingWakeAt).toBe(t0)
+      releaseResumeDeliveryHold('wake-hold')
+      await deliverPendingWake('wake-hold', 'agent-wake-hold', at + 1)
+      expect(sendPromptToSession).toHaveBeenCalledTimes(1)
+      expect(readGateRunState('wake-hold').pendingWakeAt).toBeNull()
+    } finally {
+      releaseResumeDeliveryHold('wake-hold')
+    }
+  })
+
   it('the fast-path timer and a sweep never both deliver the same debt', async () => {
     const t0 = Date.now()
     owe('wake-d', t0)
@@ -379,9 +400,42 @@ describe('context-restart-gate persistent-block alert envelope', () => {
       expect(text).toContain('124 perce folyamatosan blokkolt')
       expect(text).toContain('Ok: hard-guard-armed (phase: await-handoff) (ez az ok 4 perce all fenn')
       expect(text).not.toContain('FIGYELEM: ugyanez az ok')
-      expect(readGateRunState(name)).toMatchObject({ blockReason: 'hard-guard-armed', blockReasonSince: t0 + 120 * 60_000 })
+      expect(readGateRunState(name)).toMatchObject({ blockReason: 'hard-guard-armed:await-handoff', blockReasonSince: t0 + 120 * 60_000 })
       await checkAgent(name, t0 + 244 * 60_000)        // the same reason has now held for 124 minutes
       expect(String(calls()[calls().length - 1][2])).toContain('FIGYELEM: ugyanez az ok 124 perce valtozatlan')
+    } finally {
+      vi.mocked(getHardGuardPhase).mockReturnValue('idle')
+    }
+  })
+
+  // KISPROGI 7350 J1 (A-B-A, test from KISPROGI's review patch): past the alert threshold every tick is a
+  // 'block-alert'; the reason clock must advance on the non-alerting ones too, or a reason that left and came
+  // back between two alerts keeps its first start and is called "unchanged" again.
+  it('a reason that came back after another one between two alerts is not "unchanged" (A-B-A)', async () => {
+    const { getHardGuardPhase } = await import('../web/context-guard-runner.js')
+    const name = 'alert-reason-aba'
+    writeGateConfig(name, { enabled: true, thresholdTokens: 100, persistentBlockAlertMs: 120 * 60_000 })
+    vi.mocked(readContextTokensFromProjectDir).mockReturnValue(500)
+    vi.mocked(hasBlockingKanbanCardForAssignee).mockReturnValue(true)
+    const t0 = Date.now()
+    const calls = () => vi.mocked(createAgentMessage).mock.calls.filter((c) => String(c[2]).startsWith('[CONTEXT-RESTART-GATE-RIASZTAS]'))
+    try {
+      vi.mocked(getHardGuardPhase).mockReturnValue('await-handoff')   // B from t0
+      await checkAgent(name, t0)
+      vi.mocked(getHardGuardPhase).mockReturnValue('idle')            // A (kanban) from t0+100
+      await checkAgent(name, t0 + 100 * 60_000)
+      await checkAgent(name, t0 + 120 * 60_000)                         // alert 1: A, 20 min
+      const n1 = calls().length
+      vi.mocked(getHardGuardPhase).mockReturnValue('await-handoff')   // B again t0+130 .. t0+235
+      for (let m = 130; m <= 235; m += 5) await checkAgent(name, t0 + m * 60_000)
+      vi.mocked(getHardGuardPhase).mockReturnValue('idle')            // A again from t0+236
+      await checkAgent(name, t0 + 236 * 60_000)
+      await checkAgent(name, t0 + 240 * 60_000)                         // alert 2: A has held 4 min
+      expect(calls().length).toBe(n1 + 1)
+      const text = String(calls()[calls().length - 1][2])
+      expect(text).not.toContain('FIGYELEM: ugyanez az ok')
+      expect(text).toContain('Ok: blocking-kanban-card (active non-archived assigned work) (ez az ok 4 perce all fenn')
+      expect(readGateRunState(name)).toMatchObject({ blockReason: 'blocking-kanban-card', blockReasonSince: t0 + 236 * 60_000 })
     } finally {
       vi.mocked(getHardGuardPhase).mockReturnValue('idle')
     }
@@ -390,7 +444,13 @@ describe('context-restart-gate persistent-block alert envelope', () => {
   it('a reason detail change (counts in parentheses) is the same reason', async () => {
     const { blockReasonKey, nextBlockReasonClock } = await import('../context-restart-gate.js')
     expect(blockReasonKey('pending-outbound-messages (3 within 2h cutoff)')).toBe('pending-outbound-messages')
-    expect(blockReasonKey('hard-guard-armed (phase: await-ready)')).toBe('hard-guard-armed')
+    // KISPROGI 7350 L5b: the hard guard's phase is the condition, not a detail.
+    expect(blockReasonKey('hard-guard-armed (phase: await-ready)')).toBe('hard-guard-armed:await-ready')
+    expect(blockReasonKey('hard-guard-armed (phase: await-handoff)')).toBe('hard-guard-armed:await-handoff')
+    const g = nextBlockReasonClock({ blockReason: null, blockReasonSince: null }, 'hard-guard-armed (phase: await-handoff)', 100, 1_000)
+    expect(nextBlockReasonClock(g, 'hard-guard-armed (phase: await-handoff)', 100, 5_000)).toEqual(g)
+    expect(nextBlockReasonClock(g, 'hard-guard-armed (phase: await-ready)', 100, 9_000))
+      .toEqual({ blockReason: 'hard-guard-armed:await-ready', blockReasonSince: 9_000 })
     expect(blockReasonKey('pane-busy (mid-turn, not safe)')).not.toBe(blockReasonKey('pane-typing (mid-turn, not safe)'))
     const a = nextBlockReasonClock({ blockReason: null, blockReasonSince: null }, 'pending-outbound-messages (3 within 2h cutoff)', 100, 1_000)
     expect(a).toEqual({ blockReason: 'pending-outbound-messages', blockReasonSince: 1_000 })

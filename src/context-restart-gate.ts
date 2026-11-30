@@ -302,8 +302,15 @@ export function nextBlockClock(
  * Class of a block reason: the text before its parenthesised detail, so
  * "pending-outbound-messages (3 within 2h cutoff)" and "(2 within ...)" are the
  * same condition, while "pane-busy" and "hard-guard-armed" are not.
+ *
+ * One exception (KISPROGI 7350 L5b): the hard guard's phase is not a detail but
+ * the condition itself. 'await-handoff' (the guard waits for the agent's
+ * handoff) and 'await-ready' (the guard has restarted it and owes the resume)
+ * are two different situations, so each gets its own key and its own clock.
  */
 export function blockReasonKey(reason: string): string {
+  const phase = /^hard-guard-armed \(phase: ([^)]+)\)/.exec(reason)
+  if (phase) return `hard-guard-armed:${phase[1].trim()}`
   const i = reason.indexOf(' (')
   return (i >= 0 ? reason.slice(0, i) : reason).trim()
 }

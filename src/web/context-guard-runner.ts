@@ -26,6 +26,7 @@ import {
   type PendingResumeMap,
 } from './context-guard-resume-store.js'
 import { holdDeliveriesForResume, releaseResumeDeliveryHold, RESUME_DELIVERY_HOLD_MS } from './resume-delivery-hold.js'
+import { identitySetupPending, IDENTITY_SETUP_MAX_MS } from './identity-setup-state.js'
 import { createAgentMessage } from '../db.js'
 import {
   decideGuard,
@@ -101,10 +102,13 @@ const awaitReadyObs = new Map<string, AwaitReadyObservation>()
 // same per-agent lock, so a sweep and a follow-up never decide for the same
 // agent at once.
 
-/** First follow-up check after a restart: past the ~13 s identity setup
- *  (modal dismiss at 8 s + `/name` 5 s later, typed without the send lock), so
- *  the resume never races the `/name` keystrokes. */
-export const AWAIT_READY_FIRST_CHECK_MS = 20_000
+/** First follow-up check after a restart. The race with the identity setup
+ *  (`/name`, typed ~13-17 s after the start WITHOUT the send lock -- KISPROGI
+ *  7350 L2 measured 171 starts) is NOT solved by this delay any more: while
+ *  identity-setup-state.ts marks the session, the check treats it as not
+ *  ready, for at most IDENTITY_SETUP_MAX_MS from the restart. 15 s is just
+ *  "the session has had time to boot". */
+export const AWAIT_READY_FIRST_CHECK_MS = 15_000
 /** Period of the follow-up checks while the resume is owed. */
 export const AWAIT_READY_POLL_MS = 10_000
 
@@ -704,7 +708,13 @@ export async function checkAgent(name: string, nowMs: number): Promise<void> {
   // with another prompt vs. not up) decides between keeping the resume owed
   // and giving up, and it is what the supervisor is told when it does not go out.
   const pane = running && (needPct || awaitingReady) ? capturePane(session) : null
-  const sessionReady = running && awaitingReady
+  // The fresh session's `/name` identity setup is still being typed (no send
+  // lock): not ready, whatever the pane shows. Bounded twice -- the marker
+  // expires by itself, and this wait ends IDENTITY_SETUP_MAX_MS after the
+  // restart even if a marker were somehow refreshed.
+  const identityWait = awaitingReady && running && state.restartedAtMs !== null &&
+    nowMs - state.restartedAtMs < IDENTITY_SETUP_MAX_MS && identitySetupPending(session, nowMs)
+  const sessionReady = running && awaitingReady && !identityWait
     ? await isSessionReadyForPrompt(session)
     : false
   // One classification, two distinct signals: 'idle' (safe to restart) and
@@ -720,7 +730,7 @@ export async function checkAgent(name: string, nowMs: number): Promise<void> {
     paneState === 'busy' ||
     (nowMs >= state.deadlineMs && ((turnAt) => turnAt !== null && nowMs - turnAt < RESTART_TURN_QUIET_MS)(guardLastTurnActivityMs(name)))
   )
-  if (awaitingReady && running) noteAwaitReadyObservation(name, state, paneState, sessionReady, nowMs)
+  if (awaitingReady && running) noteAwaitReadyObservation(name, state, identityWait ? 'identity-setup' : paneState, sessionReady, nowMs)
   const inputs: GuardInputs = {
     nowMs,
     running,
@@ -917,12 +927,20 @@ export async function checkAgent(name: string, nowMs: number): Promise<void> {
           break
         }
         try {
+          // Sender 'system' (KISPROGI 7350 L4), like the give-up notice and the
+          // gate alert: the GUARD restarted the agent, the agent wrote nothing.
+          // And the text says the resume is automatic: on 2026-11-30 "kuldd
+          // ujra oket" made the supervisor hand-send a continuation that took
+          // the fresh session's first free moment (the resume then never went
+          // out). With the delivery hold such a message now waits for the
+          // resume anyway; asking for it would only duplicate the resume.
           createAgentMessage(
-            name,
+            'system',
             MAIN_AGENT_ID,
             `[CONTEXT-GUARD] Ujrainditottam a(z) "${name}" agentet -- ok: ${decision.reason}` +
             (pctRound !== null ? ` (kontextus ~${pctRound}%)` : '') +
-            `. A regi sessionbe az utolso percekben kuldott uzenetek/utasitasok ELVESZHETTEK -- ellenorizd es kuldd ujra oket.` +
+            `. A folytatasi (resume) prompt AUTOMATIKUSAN megy a friss sessionbe, elsokent (a tobbi uzenet legfeljebb ${RESUME_DELIVERY_HOLD_MS / 60_000} percig var mogotte); kezi folytatast NEM kell kuldeni. ` +
+            `Csak azt kuldd ujra, amit a regi sessionbe az utolso percekben adtal: az az utasitas ELVESZHETETT.` +
             (typeof decision.nextState.handoffStaleMinutes === 'number'
               // The generic "messages may be lost" line invites the wrong
               // conclusion when the real gap is the ARTIFACT: say explicitly

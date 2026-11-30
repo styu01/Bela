@@ -33,6 +33,7 @@ import {
   shSingleQuote,
 } from './agent-process.js'
 import { beginRestart, endRestart, isRestartInFlight } from './restart-lock.js'
+import { resumeDeliveryHoldActive, RESUME_DELIVERY_HOLD_MS } from './resume-delivery-hold.js'
 import { mainCustomProviderLaunchEnv, MainCustomProviderBroken } from './main-custom-provider-env.js'
 import { withSessionSendLock } from './session-send-lock.js'
 import { reapChannelOrphans, reapDetachedChannelClaudes, collectPollerEvidence, reapForeignMainPollers } from './channel-poller-reap.js'
@@ -2065,7 +2066,7 @@ const RECOVERY_BRIEF_MAX_FILES = 12
 // after both so the brief does not race a dialog or the probe's keystrokes.
 // sendPromptToSession still waits for idle on its own -- this delay is about
 // ORDER, not about hoping the session happens to be ready.
-const RECOVERY_BRIEF_DELAY_MS = 90_000
+export const RECOVERY_BRIEF_DELAY_MS = 90_000
 
 // Collect what the fleet knew about an agent at restart time. Every failure is
 // swallowed into a null/empty field: a brief is a convenience, and a monitor
@@ -2106,8 +2107,27 @@ function gatherRecoveryFacts(agent: string): RecoveryFacts {
 
 // After a fresh restart, tell the new session what it was in the middle of.
 // Fire-and-forget: scheduled, never awaited by the sweep.
-export function scheduleRecoveryBrief(agent: string, session: string): void {
+/** Re-check period while a guard resume holds the brief back (KISPROGI 7350 L3). */
+export const RECOVERY_BRIEF_HOLD_RETRY_MS = 15_000
+
+export function scheduleRecoveryBrief(
+  agent: string,
+  session: string,
+  delayMs: number = RECOVERY_BRIEF_DELAY_MS,
+  deferredMs: number = 0,
+): void {
   setTimeout(() => {
+    // KISPROGI 7350 L3 / BELA 7351: if the context guard restarted this agent
+    // in the meantime, its resume must be the fresh session's first prompt.
+    // Wait for the hold to end (resume delivered, or the hold's own expiry),
+    // re-checking every RECOVERY_BRIEF_HOLD_RETRY_MS. Bounded independently
+    // too: past RESUME_DELIVERY_HOLD_MS of deferral the brief goes out anyway,
+    // exactly as every held path does once a hold has run its course.
+    if (deferredMs < RESUME_DELIVERY_HOLD_MS && resumeDeliveryHoldActive(agent)) {
+      logger.info({ agent, session, deferredMs }, 'recovery-brief: deferred behind the context-guard resume hold')
+      scheduleRecoveryBrief(agent, session, RECOVERY_BRIEF_HOLD_RETRY_MS, deferredMs + RECOVERY_BRIEF_HOLD_RETRY_MS)
+      return
+    }
     void (async () => {
       try {
         const facts = gatherRecoveryFacts(agent)
@@ -2122,7 +2142,7 @@ export function scheduleRecoveryBrief(agent: string, session: string): void {
         logger.warn({ err, agent, session }, 'recovery-brief could not be delivered')
       }
     })()
-  }, RECOVERY_BRIEF_DELAY_MS)
+  }, delayMs)
 }
 
 export function startChannelPluginMonitor(): NodeJS.Timeout | null {

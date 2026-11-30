@@ -16,6 +16,22 @@
 // the fleet's messages, so after RESUME_DELIVERY_HOLD_MS everything flows again
 // and the resume simply competes like before.
 //
+// Also held (KISPROGI 7350 L3 / BELA 7351): the context-restart gate's wake
+// nudge owed from an earlier /clear (deliverPendingWakeOnce keeps the debt and
+// a later sweep retries) and the channel monitor's recovery brief after a
+// channel-down fresh start (scheduleRecoveryBrief re-checks every 15 s, bounded
+// by RESUME_DELIVERY_HOLD_MS of its own).
+//
+// NOT covered, and need not be: agent-worker. Its sessions are
+// `<MAIN_AGENT_ID>-worker` / `-worker-fast`, not `agent-<name>` sessions of an
+// agents/ directory and not the main channels session, so the guard never
+// restarts them and never owes them a resume; and the worker only ever types
+// into its own sessions. (Hidden agents/ directories such as heartbeat ARE
+// swept by the guard, but they get their prompts through the schedule runner,
+// which is held.) Cannot be held at all: a message arriving straight through a
+// Telegram channel plugin. For that the guard's busy-session extension is the
+// fallback: the resume stays owed while the session works on what came first.
+//
 // A module with NO imports on purpose: the router, the schedule runner, the
 // inbox nudge and the Telegram wake import it, and a dependency here (config,
 // fs) would both risk an import cycle with the guard runner and pull module

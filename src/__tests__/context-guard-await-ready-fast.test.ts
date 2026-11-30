@@ -12,7 +12,7 @@
 // the session "never became ready" -- which it had, in seconds.
 //
 // What is pinned here:
-//  - the resume goes out on a FAST follow-up (~20 s), not on the next sweep;
+//  - the resume goes out on a FAST follow-up (~30 s), not on the next sweep;
 //  - not before the ~13 s identity setup (`/name`) is through;
 //  - while it is owed, the delivery hold keeps other prompts out, and ends
 //    with the delivery (or on its own after RESUME_DELIVERY_HOLD_MS);
@@ -23,7 +23,7 @@
 //    with the last pane state the guard saw;
 //  - a sweep and a follow-up never decide for the same agent at once.
 import { describe, it, expect, vi, beforeEach, afterEach, afterAll } from 'vitest'
-import { mkdirSync, mkdtempSync, rmSync, readFileSync, existsSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, readFileSync, writeFileSync, existsSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 
@@ -82,14 +82,27 @@ const h = vi.hoisted(() => ({
   pane: null as string | null,
   sessionReady: false,
   readyGate: null as null | Promise<void>,
+  /** Last transcript turn line, ms ago (null = no reading). */
+  turnAgoMs: null as number | null,
   sends: [] as Array<{ session: string; text: string }>,
   messages: [] as Array<[string, string, string, string?]>,
+  /** Like the real restart path (scheduleIdentitySetup): mark the `/name` setup pending AT the restart. */
+  markIdentityOnRestart: false,
+  identityToken: null as number | null,
+  restartedAtMs: null as number | null,
 }))
 
 vi.mock('../web/agent-process.js', () => ({
   agentRunState: () => 'running',
   agentSessionName: (n: string) => `agent-${n}`,
-  restartAgentProcess: async () => ({ ok: true }),
+  restartAgentProcess: async (n: string) => {
+    h.restartedAtMs = Date.now()
+    if (h.markIdentityOnRestart) {
+      const ident = await import('../web/identity-setup-state.js')
+      h.identityToken = ident.markIdentitySetupPending(`agent-${n}`)
+    }
+    return { ok: true }
+  },
   capturePane: (session: string) => (session.startsWith('agent-') ? h.pane : null),
   isSessionReadyForPrompt: async () => {
     if (h.readyGate) await h.readyGate
@@ -121,7 +134,7 @@ vi.mock('../web/active-model.js', () => ({
   readContextTokensFromProjectDir: () => null,
   readActiveModelFromProjectDir: () => null,
   readTranscriptMtimeFromProjectDir: () => null,
-  readLastTurnActivityMs: () => null,
+  readLastTurnActivityMs: () => (h.turnAgoMs === null ? null : Date.now() - h.turnAgoMs),
 }))
 vi.mock('../web/main-agent.js', () => ({ MAIN_CHANNELS_SESSION: 'marveen-channels' }))
 vi.mock('../notify.js', () => ({ notifyChannel: async () => {} }))
@@ -171,8 +184,12 @@ beforeEach(() => {
   h.pane = null
   h.sessionReady = false
   h.readyGate = null
+  h.turnAgoMs = null
   h.sends = []
   h.messages = []
+  h.markIdentityOnRestart = false
+  h.identityToken = null
+  h.restartedAtMs = null
   for (const f of Object.values(log)) f.mockClear()
 })
 
@@ -196,7 +213,22 @@ describe('fixture sanity: the pane shapes classify as on the live surface', () =
 })
 
 describe('context-guard await-ready after a restart (2026-11-30 PROGI incident)', () => {
-  it('delivers the resume on a fast follow-up (~20 s), not on the next 5-minute sweep', async () => {
+  // KISPROGI 7350 L4: "kuldd ujra oket" made the supervisor hand-send a
+  // continuation that took the fresh session's first free moment.
+  it('the restart notice comes from "system" and says the resume is automatic', async () => {
+    await bootAndRestart()
+    const notices = h.messages.filter((m) => m[3] === 'context-guard restart notice')
+    expect(notices).toHaveLength(1)
+    const [from, to, text] = notices[0]
+    expect(from).toBe('system')
+    expect(to).toBe('marveen')
+    expect(text).toContain(`"${AGENT}"`)
+    expect(text).toContain('AUTOMATIKUSAN megy a friss sessionbe, elsokent')
+    expect(text).toContain('kezi folytatast NEM kell kuldeni')
+    expect(text).not.toContain('kuldd ujra oket')
+  })
+
+  it('delivers the resume on a fast follow-up (~30 s), not on the next 5-minute sweep', async () => {
     await bootAndRestart()
     h.sessionReady = true
     await vi.advanceTimersByTimeAsync(runner.AWAIT_READY_FIRST_CHECK_MS + 1)
@@ -208,12 +240,56 @@ describe('context-guard await-ready after a restart (2026-11-30 PROGI incident)'
     expect(giveUps()).toHaveLength(0)
   })
 
-  it('never types before the identity setup (`/name`, ~13 s) is through', async () => {
+  it('does not type before the first follow-up check', async () => {
     await bootAndRestart()
     h.sessionReady = true
     await vi.advanceTimersByTimeAsync(runner.AWAIT_READY_FIRST_CHECK_MS - 1_000)
     expect(resumes()).toHaveLength(0)
-    expect(runner.AWAIT_READY_FIRST_CHECK_MS).toBeGreaterThanOrEqual(15_000)
+  })
+
+  // KISPROGI 7350 L2 / BELA 7351: deterministic, not a delay -- while the
+  // identity setup marks the session the first resume waits, at most 60 s.
+  it('waits for the `/name` identity setup to finish before the first resume', async () => {
+    h.markIdentityOnRestart = true
+    await bootAndRestart()
+    // After bootAndRestart's vi.resetModules: the instance the runner uses.
+    const ident = await import('../web/identity-setup-state.js')
+    expect(h.identityToken).not.toBeNull()
+    h.sessionReady = true
+    // 40 s after the restart: every follow-up so far saw a ready session, but `/name` is still in flight.
+    await vi.advanceTimersByTimeAsync(h.restartedAtMs! + 40_000 - Date.now())
+    expect(resumes()).toHaveLength(0)
+    expect(hold.resumeDeliveryHoldActive(AGENT)).toBe(true)
+    ident.markIdentitySetupDone(`agent-${AGENT}`, h.identityToken!)
+    await vi.advanceTimersByTimeAsync(runner.AWAIT_READY_POLL_MS + 1)
+    expect(resumes()).toHaveLength(1)
+  })
+
+  it('a marker that is never cleared does not hold the resume past IDENTITY_SETUP_MAX_MS from the restart', async () => {
+    h.markIdentityOnRestart = true                     // its "done" never comes
+    await bootAndRestart()
+    // After bootAndRestart's vi.resetModules: the instance the runner uses.
+    const ident = await import('../web/identity-setup-state.js')
+    try {
+      h.sessionReady = true
+      await vi.advanceTimersByTimeAsync(h.restartedAtMs! + ident.IDENTITY_SETUP_MAX_MS - 1_000 - Date.now())
+      expect(resumes()).toHaveLength(0)
+      await vi.advanceTimersByTimeAsync(1_000 + runner.AWAIT_READY_POLL_MS + 1)
+      expect(resumes()).toHaveLength(1)
+    } finally {
+      ident.markIdentitySetupDone(`agent-${AGENT}`, h.identityToken!)
+    }
+  })
+
+  it('an earlier setup finishing does not clear a later one for the same session', async () => {
+    const ident = await import('../web/identity-setup-state.js')
+    const s = 'identity-overlap-session'
+    const first = ident.markIdentitySetupPending(s, 1_000)
+    const second = ident.markIdentitySetupPending(s, 2_000)   // a second respawn before the first finished
+    ident.markIdentitySetupDone(s, first)
+    expect(ident.identitySetupPending(s, 3_000)).toBe(true)
+    ident.markIdentitySetupDone(s, second)
+    expect(ident.identitySetupPending(s, 3_000)).toBe(false)
   })
 
   it('holds the other prompt paths while the resume is owed, releases on delivery', async () => {
@@ -299,6 +375,45 @@ describe('context-guard await-ready after a restart (2026-11-30 PROGI incident)'
     await vi.advanceTimersByTimeAsync(runner.AWAIT_READY_POLL_MS + 1)
     const obs = log.info.mock.calls.filter((c) => c[1] === 'context-guard: await-ready observation').map((c) => (c[0] as { pane: string }).pane)
     expect(obs).toEqual(['busy', 'ready'])
+  })
+
+  // KISPROGI 7350 L1 (M11): past the deadline the pane can read idle between two
+  // tool calls of a running turn while the session is still not prompt-ready;
+  // a transcript turn line younger than RESTART_TURN_QUIET_MS counts as working.
+  it('past the deadline a fresh transcript turn (idle-looking pane) keeps the resume owed; without it the guard gives up', async () => {
+    const { READY_TIMEOUT_MS } = await import('../context-guard.js')
+    await bootAndRestart()
+    h.pane = IDLE_PANE        // reads idle ...
+    h.sessionReady = false    // ... but the double-sampled readiness says no (mid-turn gap)
+    h.turnAgoMs = 5_000       // the transcript keeps writing
+    await vi.advanceTimersByTimeAsync(READY_TIMEOUT_MS + 60_000)
+    expect(giveUps()).toHaveLength(0)
+    expect(runner.getHardGuardPhase(AGENT)).toBe('await-ready')
+    h.turnAgoMs = 10 * 60_000 // the turn line goes stale: not working any more
+    await vi.advanceTimersByTimeAsync(runner.AWAIT_READY_POLL_MS + 1)
+    expect(giveUps()).toHaveLength(1)
+  })
+
+  // KISPROGI 7350 L1 (M6): a resume obligation restored by a new dashboard
+  // process gets the same delivery hold (for what is left of the window).
+  it('a restored obligation holds deliveries for the rest of the window and is checked on the fast cadence', async () => {
+    writeFileSync(PENDING, JSON.stringify({ [AGENT]: { restartedAtMs: T0 - 60_000, handoffStaleMinutes: null, reason: 'x' } }))
+    vi.resetModules()
+    runner = await import('../web/context-guard-runner.js')
+    hold = await import('../web/resume-delivery-hold.js')
+    h.pane = BUSY_PANE
+    timers.push(runner.startContextGuardRunner())
+    expect(runner.getHardGuardPhase(AGENT)).toBe('await-ready')
+    expect(hold.resumeDeliveryHoldActive(AGENT)).toBe(true)
+    // the window is measured from the RESTART, not from the dashboard start
+    await vi.advanceTimersByTimeAsync(hold.RESUME_DELIVERY_HOLD_MS - 60_000 - 1_000)
+    expect(hold.resumeDeliveryHoldActive(AGENT)).toBe(true)
+    await vi.advanceTimersByTimeAsync(2_000)
+    expect(hold.resumeDeliveryHoldActive(AGENT)).toBe(false)
+    h.pane = IDLE_PANE
+    h.sessionReady = true
+    await vi.advanceTimersByTimeAsync(runner.AWAIT_READY_POLL_MS + 1)
+    expect(resumes()).toHaveLength(1) // fast cadence: ~2 min after boot, before the 270 s initial sweep
   })
 
   it('a sweep and a follow-up never decide for the same agent at once', async () => {

@@ -11,6 +11,7 @@ import { readContextTokensFromProjectDir } from './active-model.js'
 import { MAIN_CHANNELS_SESSION } from './main-agent.js'
 import { withSessionSendLock } from './session-send-lock.js'
 import { getHardGuardPhase } from './context-guard-runner.js'
+import { resumeDeliveryHoldActive } from './resume-delivery-hold.js'
 import { readGateConfig, readGateRunState, writeGateRunState } from './context-restart-gate-store.js'
 import { readFleetPauseState } from './usage-fleet-pause.js'
 import {
@@ -132,6 +133,14 @@ async function deliverPendingWakeOnce(name: string, session: string, nowMs: numb
   if (action === 'drop') {
     logger.info({ agent: name, ageMs: due === null ? null : nowMs - due }, 'context-restart-gate: wake nudge dropped (stale)')
     clearDebt()
+    return
+  }
+  // KISPROGI 7350 L3 / BELA 7351: the hard guard restarted this agent and owes
+  // it a resume, which must be the fresh session's first prompt. Keep the debt
+  // and let a later sweep retry; the hold ends with the resume or on its own
+  // (RESUME_DELIVERY_HOLD_MS, far inside WAKE_MAX_AGE_MS).
+  if (resumeDeliveryHoldActive(name, nowMs)) {
+    logger.info({ agent: name }, 'context-restart-gate: wake nudge deferred (resume delivery hold)')
     return
   }
   try {
@@ -747,6 +756,16 @@ export async function checkAgent(name: string, nowMs: number): Promise<void> {
     }
 
     case 'block-alert': {
+      // Past persistentBlockAlertMs EVERY tick decides 'block-alert', not just
+      // the ones where an alert is due (KISPROGI 7350 J1). So the per-reason
+      // clock advances here on every tick: advanced only on the alerting
+      // ticks, a reason that changed and came back between two alerts (A-B-A)
+      // kept its first start and was called "unchanged" again.
+      const reasonClock = nextBlockReasonClock(effectiveState, decision.reason, effectiveState.firstBlockedAt ?? nowMs, nowMs)
+      if (reasonClock.blockReason !== effectiveState.blockReason || reasonClock.blockReasonSince !== effectiveState.blockReasonSince) {
+        effectiveState = { ...effectiveState, ...reasonClock }
+        writeGateRunState(name, effectiveState)
+      }
       // Continuous blocking for >= persistentBlockAlertMs. Alert bigme, but
       // only once per persistentBlockAlertMs to avoid message spam.
       const alertDue = effectiveState.lastAlertAt === null
@@ -756,9 +775,8 @@ export async function checkAgent(name: string, nowMs: number): Promise<void> {
           ? Math.round((nowMs - effectiveState.firstBlockedAt) / 60_000)
           : '?'
         // How long THIS reason has held (the streak may span several).
-        const reasonClock = nextBlockReasonClock(effectiveState, decision.reason, effectiveState.firstBlockedAt ?? nowMs, nowMs)
-        const reasonMin = reasonClock.blockReasonSince !== null
-          ? Math.round((nowMs - reasonClock.blockReasonSince) / 60_000)
+        const reasonMin = effectiveState.blockReasonSince !== null
+          ? Math.round((nowMs - effectiveState.blockReasonSince) / 60_000)
           : null
         try {
           // When the block reason is child processes, include their args so
@@ -796,7 +814,6 @@ export async function checkAgent(name: string, nowMs: number): Promise<void> {
             'context-restart-gate: persistent-block alert sent')
           writeGateRunState(name, {
             ...effectiveState,
-            ...reasonClock,
             firstBlockedAt: effectiveState.firstBlockedAt ?? nowMs,
             lastAlertAt: nowMs,
           })
