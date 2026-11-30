@@ -298,6 +298,33 @@ export function nextBlockClock(
   return firstBlockedAt ?? nowMs
 }
 
+/**
+ * Class of a block reason: the text before its parenthesised detail, so
+ * "pending-outbound-messages (3 within 2h cutoff)" and "(2 within ...)" are the
+ * same condition, while "pane-busy" and "hard-guard-armed" are not.
+ */
+export function blockReasonKey(reason: string): string {
+  const i = reason.indexOf(' (')
+  return (i >= 0 ? reason.slice(0, i) : reason).trim()
+}
+
+/**
+ * Advance the per-reason clock alongside the streak clock. A streak that ended
+ * (null) ends the reason too; a new reason class restarts it at nowMs; the
+ * same class keeps its start. Pure.
+ */
+export function nextBlockReasonClock(
+  prev: { blockReason: string | null; blockReasonSince: number | null },
+  reason: string,
+  firstBlockedAt: number | null,
+  nowMs: number,
+): { blockReason: string | null; blockReasonSince: number | null } {
+  if (firstBlockedAt === null) return { blockReason: null, blockReasonSince: null }
+  const key = blockReasonKey(reason)
+  if (prev.blockReason === key && prev.blockReasonSince !== null) return { blockReason: key, blockReasonSince: prev.blockReasonSince }
+  return { blockReason: key, blockReasonSince: nowMs }
+}
+
 // ---- Wake nudge after a /clear ----------------------------------------------
 //
 // A /clear leaves a fresh session that holds the injected SessionStart context

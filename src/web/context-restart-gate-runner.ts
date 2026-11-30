@@ -27,6 +27,7 @@ import {
   decideGate,
   decideWake,
   nextBlockClock,
+  nextBlockReasonClock,
   PRE_CLEAR_NOTICE_MS,
   WAKE_DELAY_MS,
   type GateInputs,
@@ -560,7 +561,7 @@ export async function checkAgent(name: string, nowMs: number): Promise<void> {
       // Not waiting for the gate while stopped: the streak and any pre-clear
       // notice belong to the session that is gone. A pending wake is left for
       // decideWake, which drops it once it is stale.
-      writeGateRunState(name, { ...runState, firstBlockedAt: null, preClearNoticeAt: null })
+      writeGateRunState(name, { ...runState, firstBlockedAt: null, preClearNoticeAt: null, blockReason: null, blockReasonSince: null })
     }
     return
   }
@@ -657,6 +658,12 @@ export async function checkAgent(name: string, nowMs: number): Promise<void> {
     effectiveState = { ...effectiveState, preClearNoticeAt: null }
     writeGateRunState(name, effectiveState)
   }
+  // Nothing blocks right now: the per-reason clock ends, so a later block of
+  // the same class starts its own count instead of inheriting this one.
+  if (decision.action === 'allow' && (effectiveState.blockReason !== null || effectiveState.blockReasonSince !== null)) {
+    effectiveState = { ...effectiveState, blockReason: null, blockReasonSince: null }
+    writeGateRunState(name, effectiveState)
+  }
 
   switch (decision.action) {
     case 'allow': {
@@ -714,6 +721,8 @@ export async function checkAgent(name: string, nowMs: number): Promise<void> {
         writeGateRunState(name, {
           ...effectiveState,
           firstBlockedAt: null,
+          blockReason: null,
+          blockReasonSince: null,
           lastClearAt: nowMs,
           preClearNoticeAt: null,
           // Owe the fresh session a wake nudge (see WAKE_DELAY_MS), unless switched off for this agent.
@@ -746,6 +755,11 @@ export async function checkAgent(name: string, nowMs: number): Promise<void> {
         const blockedSinceMin = effectiveState.firstBlockedAt !== null
           ? Math.round((nowMs - effectiveState.firstBlockedAt) / 60_000)
           : '?'
+        // How long THIS reason has held (the streak may span several).
+        const reasonClock = nextBlockReasonClock(effectiveState, decision.reason, effectiveState.firstBlockedAt ?? nowMs, nowMs)
+        const reasonMin = reasonClock.blockReasonSince !== null
+          ? Math.round((nowMs - reasonClock.blockReasonSince) / 60_000)
+          : null
         try {
           // When the block reason is child processes, include their args so
           // bigme can identify the culprit at a glance (no post-hoc investigation).
@@ -758,9 +772,15 @@ export async function checkAgent(name: string, nowMs: number): Promise<void> {
           }
           // A block that cannot clear is a finding, not patience (upstream cbef8ef4, GATEDEADLOCK922): past
           // NEVER_CLEARS_MIN of the same block the alert says so instead of repeating itself.
-          const stuckLong = typeof blockedSinceMin === 'number' && blockedSinceMin >= NEVER_CLEARS_MIN
+          // Measured on the REASON's own clock, not the streak's (2026-11-30: a
+          // 124-minute streak whose current reason was 4 minutes old was called
+          // "the same reason unchanged for 124 minutes").
+          const stuckLong = reasonMin !== null && reasonMin >= NEVER_CLEARS_MIN
           const escalation = stuckLong
-            ? ` FIGYELEM: ugyanez az ok ${blockedSinceMin} perce valtozatlan, tehat ez a feltetel magatol valoszinuleg NEM fog megszunni. Ez lelet, nem varakozas: vagy a blokkolo dolgot kell lezarni, vagy a kaput kell ra felkesziteni.`
+            ? ` FIGYELEM: ugyanez az ok ${reasonMin} perce valtozatlan, tehat ez a feltetel magatol valoszinuleg NEM fog megszunni. Ez lelet, nem varakozas: vagy a blokkolo dolgot kell lezarni, vagy a kaput kell ra felkesziteni.`
+            : ''
+          const reasonAge = reasonMin !== null && typeof blockedSinceMin === 'number' && reasonMin < blockedSinceMin
+            ? ` (ez az ok ${reasonMin} perce all fenn; a blokk kozben mas okokkal kezdodott)`
             : ''
           // Sender and prefix (upstream cbef8ef4, GATESENDER922): the alert used to be written in the WATCHED
           // agent's name (measured here: 116 of 329 under a sub-agent's name), so a genuine system alert failed the
@@ -769,13 +789,14 @@ export async function checkAgent(name: string, nowMs: number): Promise<void> {
           createAgentMessage(
             'system',
             MAIN_AGENT_ID,
-            `[CONTEXT-RESTART-GATE-RIASZTAS] A(z) "${name}" agens kapuja ${blockedSinceMin} perce folyamatosan blokkolt. Ok: ${decision.reason}.${childInfo} A(z) ${Math.round(cfg.thresholdTokens / 1000)}k tokenes kuszob ele ert, de a kapu nem enged -- ellenorizd hogy nincs-e elakadt munka.${escalation} (Tajekoztatas, nem muveletkeres.)`,
+            `[CONTEXT-RESTART-GATE-RIASZTAS] A(z) "${name}" agens kapuja ${blockedSinceMin} perce folyamatosan blokkolt. Ok: ${decision.reason}${reasonAge}.${childInfo} A(z) ${Math.round(cfg.thresholdTokens / 1000)}k tokenes kuszob ele ert, de a kapu nem enged -- ellenorizd hogy nincs-e elakadt munka.${escalation} (Tajekoztatas, nem muveletkeres.)`,
             GATE_ALERT_ORIGIN_NOTE,
           )
           logger.warn({ agent: name, reason: decision.reason, blockedSinceMin },
             'context-restart-gate: persistent-block alert sent')
           writeGateRunState(name, {
             ...effectiveState,
+            ...reasonClock,
             firstBlockedAt: effectiveState.firstBlockedAt ?? nowMs,
             lastAlertAt: nowMs,
           })
@@ -791,8 +812,18 @@ export async function checkAgent(name: string, nowMs: number): Promise<void> {
       const firstBlockedAt = nextBlockClock(
         effectiveState.firstBlockedAt, inputs.contextTokens, cfg.thresholdTokens, nowMs,
       )
-      if (firstBlockedAt !== effectiveState.firstBlockedAt) {
-        writeGateRunState(name, { ...effectiveState, firstBlockedAt, preClearNoticeAt: null })
+      const reasonClock = nextBlockReasonClock(effectiveState, decision.reason, firstBlockedAt, nowMs)
+      if (
+        firstBlockedAt !== effectiveState.firstBlockedAt ||
+        reasonClock.blockReason !== effectiveState.blockReason ||
+        reasonClock.blockReasonSince !== effectiveState.blockReasonSince
+      ) {
+        writeGateRunState(name, {
+          ...effectiveState,
+          firstBlockedAt,
+          ...reasonClock,
+          preClearNoticeAt: null,
+        })
       }
       break
     }

@@ -373,6 +373,12 @@ export interface GuardState {
    *  aborted-busy/skipped-locked result gets retried on the next sweep instead
    *  of being silently recorded as done. */
   prepNudgeSent: boolean
+  /** await-ready: when the fresh restart happened (ms), null in every other
+   *  phase. The ready deadline alone cannot bound the busy-session extension
+   *  (see RESUME_BUSY_CAP_MS): a restored obligation's deadline is already the
+   *  cap edge, a fresh one's is READY_TIMEOUT_MS after the restart, so the cap
+   *  is measured from here. */
+  restartedAtMs: number | null
 }
 
 export const INITIAL_GUARD_STATE: GuardState = {
@@ -383,6 +389,7 @@ export const INITIAL_GUARD_STATE: GuardState = {
   saturatedStreak: 0,
   handoffStaleMinutes: null,
   prepNudgeSent: false,
+  restartedAtMs: null,
 }
 
 /** Idle-phase sweeps that must agree the pane is saturated before the net
@@ -515,6 +522,33 @@ export interface GuardDecision {
 // longer than an uninterrupted one, but never past the TTL.
 export const READY_TIMEOUT_MS = 20 * 60_000
 
+/**
+ * Absolute cap, measured from the restart, on how long a resume stays owed to a
+ * session that is demonstrably WORKING (busy pane / fresh transcript turn) when
+ * the ready deadline passes.
+ *
+ * READY_TIMEOUT_MS answers "did the fresh session come up at all"; a busy
+ * session already did -- it accepted another prompt first (the supervisor's
+ * hand-sent continuation, a schedule, a Telegram message) and is working on
+ * it. Measured 2026-11-30 (PROGI, 04:27 and 06:41): both fresh sessions were
+ * prompt-ready within seconds, an inter-agent message landed before the next
+ * guard check, the agent then worked for 20+ minutes without one idle sweep,
+ * and the guard gave up with a notice claiming the session "never became
+ * ready". Giving up on a working session drops the handoff pointer for no
+ * reason; waiting forever would fire "continue from your handoff" into work
+ * that has long moved on. The cap is the persisted obligation's TTL
+ * (PENDING_RESUME_TTL_MS is defined from it), so a dashboard restart cannot
+ * stretch it either.
+ */
+export const RESUME_BUSY_CAP_MS = 30 * 60_000
+
+/**
+ * Reason while the ready deadline has passed but the session is working, so the
+ * resume stays owed (see RESUME_BUSY_CAP_MS). The runner matches it to log the
+ * extension once.
+ */
+export const RESUME_DEFERRED_BUSY_REASON = 'ready deadline passed but the session is working -- resume still owed'
+
 function cooldown(nowMs: number, cfg: ContextGuardConfig, reason: string): GuardDecision {
   return {
     action: 'none',
@@ -527,6 +561,7 @@ function cooldown(nowMs: number, cfg: ContextGuardConfig, reason: string): Guard
       saturatedStreak: 0,
       handoffStaleMinutes: null,
       prepNudgeSent: false,
+      restartedAtMs: null,
     },
   }
 }
@@ -545,6 +580,7 @@ function restartDecision(nowMs: number, reason: string, staleMinutes: HandoffSta
       saturatedStreak: 0,
       handoffStaleMinutes: staleMinutes,
       prepNudgeSent: false,
+      restartedAtMs: nowMs,
     },
   }
 }
@@ -713,13 +749,20 @@ export function decideGuard(
             saturatedStreak: 0,
             handoffStaleMinutes: null,
             prepNudgeSent: false,
+            restartedAtMs: null,
           },
         }
       }
-      if (nowMs >= state.deadlineMs) {
-        return cooldown(nowMs, cfg, RESUME_GIVE_UP_REASON)
+      if (nowMs < state.deadlineMs) return none('waiting for restarted session')
+      // Past the ready deadline. A session that is positively working is up and
+      // took another prompt first: keep the resume owed until the cap. Give up
+      // only on a session that is stopped or not working (never booted, wedged
+      // behind a dialog) -- or once the cap is reached.
+      const restartedAt = state.restartedAtMs ?? (state.deadlineMs - READY_TIMEOUT_MS)
+      if (inputs.running && inputs.paneBusy && nowMs < restartedAt + RESUME_BUSY_CAP_MS) {
+        return none(RESUME_DEFERRED_BUSY_REASON)
       }
-      return none('waiting for restarted session')
+      return cooldown(nowMs, cfg, RESUME_GIVE_UP_REASON)
     }
   }
 }
@@ -850,6 +893,7 @@ function handoffRequest(
       saturatedStreak: 0,
       handoffStaleMinutes: null,
       prepNudgeSent: false,
+      restartedAtMs: null,
     },
   }
 }

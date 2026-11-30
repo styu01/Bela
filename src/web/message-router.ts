@@ -28,6 +28,7 @@ import {
   sessionExistsOnHost,
   capturePane,
 } from './agent-process.js'
+import { resumeDeliveryHoldActive } from './resume-delivery-hold.js'
 import { detectPaneState, footerWordsOffAnchor, type PaneState } from '../pane-state.js'
 import { setLastInboundModality } from './voice-modality.js'
 import { classifyAgentMessage, wrapAgentMessageForDelivery } from './agent-message-wrap.js'
@@ -52,6 +53,8 @@ const routerLoggedMisses: Set<number> = new Set()
 // set so a message already logged as "not ready" still gets this (different) line. Cleared with
 // routerLoggedMisses on every outcome.
 const routerDialogHeldLogged: Set<number> = new Set()
+// Messages held because the target owes its context-guard resume prompt first; logged once per message.
+const routerResumeHeldLogged: Set<number> = new Set()
 // Per-message consecutive tmux-inject-failure counter. A send that THROWS
 // (send-keys hit the pane at a bad instant -- e.g. the receiver was mid-turn /
 // momentarily un-ready despite passing the readiness check) used to instant-
@@ -608,6 +611,19 @@ export async function runMessageRouterTick(): Promise<void> {
         }
         continue
       }
+
+      // A guard-restarted session owes its resume prompt FIRST
+      // (context-guard-resume-store.ts, measured 2026-11-30: a message
+      // delivered seconds after the restart kept the agent busy for 20+ min
+      // and the resume was dropped). Bounded hold: the message just waits.
+      if (resumeDeliveryHoldActive(msg.to_agent, now)) {
+        if (!routerResumeHeldLogged.has(msg.id)) {
+          logger.info({ id: msg.id, to: msg.to_agent, session }, 'Agent message held: target owes its context-guard resume prompt first')
+          routerResumeHeldLogged.add(msg.id)
+        }
+        continue
+      }
+      routerResumeHeldLogged.delete(msg.id)
 
       if (!(await isSessionReadyForPrompt(session, host))) {
         // ---- session-stuck detection (card 2922e380 thread a) ----

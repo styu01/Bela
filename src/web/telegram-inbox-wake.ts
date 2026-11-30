@@ -10,6 +10,7 @@ import {
   sendPromptToSession,
   sessionExistsOnHost,
 } from './agent-process.js'
+import { resumeDeliveryHoldActive } from './resume-delivery-hold.js'
 
 // --- sub-agent Telegram inbox wake-nudge --------------------------------------
 // Extends the main-agent wake-nudge (message-router.ts) to the
@@ -188,6 +189,10 @@ export async function maybeWakeSubAgentsForTelegram(now: number): Promise<void> 
       // Budget + backoff cheap gates (no tmux I/O yet).
       if (state.attempts >= SUB_TELEGRAM_WAKE_MAX_ATTEMPTS) continue
       if (now - state.lastWakeAt < wakeBackoffMs(state.attempts, SUB_TELEGRAM_WAKE_DEBOUNCE_MS, SUB_TELEGRAM_WAKE_MAX_DEBOUNCE_MS)) continue
+
+      // A guard-restarted session owes its resume prompt first (bounded hold,
+      // context-guard-resume-store.ts); the wake waits, its budget untouched.
+      if (resumeDeliveryHoldActive(name, now)) continue
 
       const host = readAgentRemoteHost(name)
       const session = agentSessionName(name)

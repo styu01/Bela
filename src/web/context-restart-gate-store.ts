@@ -67,6 +67,17 @@ export interface GateRunState {
    * fresh session woken on the next sweep instead of silently mute.
    */
   pendingWakeAt: number | null
+  /**
+   * Class of the CURRENT block reason (detail in parentheses stripped, see
+   * blockReasonKey) and since when it has held; null when not blocked. The
+   * streak clock (firstBlockedAt) spans every reason of one continuous block,
+   * so it cannot say whether the SAME condition has been stuck -- measured
+   * 2026-11-30: a 124-minute streak of busy/outbound/guard blocks was alerted
+   * as "the same reason unchanged for 124 minutes" while the reason it named
+   * had held for 4.
+   */
+  blockReason: string | null
+  blockReasonSince: number | null
 }
 
 const EMPTY_STATE: GateRunState = {
@@ -75,6 +86,8 @@ const EMPTY_STATE: GateRunState = {
   lastClearAt: null,
   preClearNoticeAt: null,
   pendingWakeAt: null,
+  blockReason: null,
+  blockReasonSince: null,
 }
 
 function readStateRaw(): Record<string, unknown> {
@@ -94,6 +107,8 @@ function normalizeState(raw: unknown): GateRunState {
     lastClearAt:    msOrNull(o.lastClearAt),
     preClearNoticeAt: msOrNull(o.preClearNoticeAt),
     pendingWakeAt:  msOrNull(o.pendingWakeAt),
+    blockReason:    typeof o.blockReason === 'string' && o.blockReason.length > 0 ? o.blockReason : null,
+    blockReasonSince: msOrNull(o.blockReasonSince),
   }
 }
 

@@ -266,7 +266,7 @@ describe('decideGuard: idle', () => {
 
   it('resets to initial state when fully disarmed (guard + net off)', () => {
     const disarmed = { ...CFG, enabled: false, saturationRestart: false }
-    const stale: GuardState = { phase: 'await-handoff', handoffMtimeAtRequest: 1, deadlineMs: 2, cooldownUntilMs: 0, saturatedStreak: 0, handoffStaleMinutes: null, prepNudgeSent: false }
+    const stale: GuardState = { phase: 'await-handoff', handoffMtimeAtRequest: 1, deadlineMs: 2, cooldownUntilMs: 0, saturatedStreak: 0, handoffStaleMinutes: null, prepNudgeSent: false, restartedAtMs: null }
     const d = decideGuard(stale, inputs({ pct: 0.99, paneSaturated: true }), disarmed)
     expect(d.action).toBe('none')
     expect(d.nextState).toEqual(INITIAL_GUARD_STATE)
@@ -274,7 +274,7 @@ describe('decideGuard: idle', () => {
 
   it('stands down a stale await-handoff into cooldown when the guard is disabled mid-sequence', () => {
     const netOnly = { ...CFG, enabled: false }
-    const stale: GuardState = { phase: 'await-handoff', handoffMtimeAtRequest: 1, deadlineMs: 2, cooldownUntilMs: 0, saturatedStreak: 0, handoffStaleMinutes: null, prepNudgeSent: false }
+    const stale: GuardState = { phase: 'await-handoff', handoffMtimeAtRequest: 1, deadlineMs: 2, cooldownUntilMs: 0, saturatedStreak: 0, handoffStaleMinutes: null, prepNudgeSent: false, restartedAtMs: null }
     const d = decideGuard(stale, inputs({ pct: 0.99 }), netOnly)
     expect(d.action).toBe('none')
     expect(d.nextState.phase).toBe('cooldown')
@@ -441,6 +441,7 @@ describe('saturation net (samu 2026-07-18 stall)', () => {
       cooldownUntilMs: 0,
       saturatedStreak: 0,
       handoffStaleMinutes: null, prepNudgeSent: false,
+      restartedAtMs: null,
     }
     const d = decideGuard(awaiting, inputs({ paneSaturated: true, paneIdle: false }), CFG)
     expect(d.action).toBe('restart')
@@ -461,6 +462,7 @@ describe('saturation net (samu 2026-07-18 stall)', () => {
       cooldownUntilMs: NOW + 60_000,
       saturatedStreak: 0,
       handoffStaleMinutes: null, prepNudgeSent: false,
+      restartedAtMs: null,
     }
     const d = decideGuard(cooling, inputs({ paneSaturated: true }), netOnly)
     expect(d.action).toBe('none')
@@ -482,6 +484,7 @@ describe('decideGuard: await-handoff', () => {
     cooldownUntilMs: 0,
     saturatedStreak: 0,
     handoffStaleMinutes: null, prepNudgeSent: false,
+    restartedAtMs: null,
   }
 
   it('restarts once the handoff is written and the pane is idle', () => {
@@ -614,6 +617,7 @@ describe('stale handoff (GUARDSTALEHO817)', () => {
     cooldownUntilMs: 0,
     saturatedStreak: 0,
     handoffStaleMinutes: null, prepNudgeSent: false,
+    restartedAtMs: null,
   }
   // Handoff written 20 minutes ago (after the request), last transcript
   // activity 1 minute ago: 19 minutes of work the handoff does not cover.
@@ -711,6 +715,7 @@ describe('decideGuard: await-ready', () => {
     cooldownUntilMs: 0,
     saturatedStreak: 0,
     handoffStaleMinutes: null, prepNudgeSent: false,
+    restartedAtMs: null,
   }
 
   it('injects the resume prompt when the session is ready, then cools down', () => {
@@ -741,6 +746,7 @@ describe('decideGuard: cooldown', () => {
     cooldownUntilMs: NOW + 60_000,
     saturatedStreak: 0,
     handoffStaleMinutes: null, prepNudgeSent: false,
+    restartedAtMs: null,
   }
 
   it('suppresses everything during cooldown, even a huge pct', () => {
@@ -891,6 +897,7 @@ describe('decideGuard -- idle-flush tier', () => {
       cooldownUntilMs: 0,
       saturatedStreak: 0,
       handoffStaleMinutes: null, prepNudgeSent: false,
+      restartedAtMs: null,
     }
     const d = decideGuard(awaiting, inputs({ handoffMtime: NOW, paneIdle: true }), IDLE_CFG)
     expect(d.action).toBe('restart')

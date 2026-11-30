@@ -25,6 +25,7 @@ import {
   type PendingResume,
   type PendingResumeMap,
 } from './context-guard-resume-store.js'
+import { holdDeliveriesForResume, releaseResumeDeliveryHold, RESUME_DELIVERY_HOLD_MS } from './resume-delivery-hold.js'
 import { createAgentMessage } from '../db.js'
 import {
   decideGuard,
@@ -34,6 +35,8 @@ import {
   IDLE_FLUSH_REASON_PREFIX,
   INITIAL_GUARD_STATE,
   READY_TIMEOUT_MS,
+  RESUME_BUSY_CAP_MS,
+  RESUME_DEFERRED_BUSY_REASON,
   RESUME_GIVE_UP_REASON,
   STALE_REFRESH_REASON_PREFIX,
   type GuardState,
@@ -73,6 +76,88 @@ const guardStates = new Map<string, GuardState>()
 // when an entry is actually added or removed.
 let pendingResumes: PendingResumeMap = {}
 
+// What the guard saw of a fresh session while it owed the resume. Only for
+// telling the supervisor the truth when the resume does not go out, and for
+// wording a resume that arrives after the session already took other work.
+// In-memory: a dashboard restart loses it, which only costs the detail.
+interface AwaitReadyObservation {
+  /** Pane classification at the last await-ready check. */
+  lastPaneState: string
+  /** The session was seen positively working (busy pane) at least once. */
+  everBusy: boolean
+  /** The past-deadline extension was logged once already. */
+  extensionLogged: boolean
+}
+const awaitReadyObs = new Map<string, AwaitReadyObservation>()
+
+// ---- Fast readiness follow-up ------------------------------------------------
+//
+// The sweep runs every INTERVAL_MS (5 min). That is fine for measuring context
+// growth, and it was the whole reason the resume missed on 2026-11-30: a fresh
+// session is free for seconds-to-minutes after boot, and whatever reaches it
+// first owns the next 20+ minutes. So after a guard restart the agent gets its
+// own short-period check until the resume is delivered or the obligation ends.
+// It calls the SAME checkAgent the sweep calls (one decision path), through the
+// same per-agent lock, so a sweep and a follow-up never decide for the same
+// agent at once.
+
+/** First follow-up check after a restart: past the ~13 s identity setup
+ *  (modal dismiss at 8 s + `/name` 5 s later, typed without the send lock), so
+ *  the resume never races the `/name` keystrokes. */
+export const AWAIT_READY_FIRST_CHECK_MS = 20_000
+/** Period of the follow-up checks while the resume is owed. */
+export const AWAIT_READY_POLL_MS = 10_000
+
+const followUpTimers = new Map<string, NodeJS.Timeout>()
+const checksInFlight = new Set<string>()
+
+/**
+ * checkAgent under a per-agent lock. Returns false when a check for the same
+ * agent is already running (the caller just tries again later). Exported for
+ * the regression test.
+ */
+export async function checkAgentExclusive(name: string, nowMs: number): Promise<boolean> {
+  if (checksInFlight.has(name)) return false
+  checksInFlight.add(name)
+  try {
+    await checkAgent(name, nowMs)
+    return true
+  } finally {
+    checksInFlight.delete(name)
+  }
+}
+
+/**
+ * Start (or keep) the fast readiness follow-up for `name`. Idempotent: an
+ * existing chain is left alone. The chain stops by itself as soon as the agent
+ * is no longer in 'await-ready'. Exported for the regression test.
+ */
+export function scheduleAwaitReadyFollowUp(name: string, firstDelayMs: number = AWAIT_READY_FIRST_CHECK_MS): void {
+  if (followUpTimers.has(name)) return
+  const tick = async (): Promise<void> => {
+    followUpTimers.delete(name)
+    if (guardStates.get(name)?.phase !== 'await-ready') return
+    try {
+      await checkAgentExclusive(name, Date.now())
+    } catch (err) {
+      logger.debug({ err, agent: name }, 'context-guard: await-ready follow-up check error')
+    }
+    if (guardStates.get(name)?.phase === 'await-ready') arm(AWAIT_READY_POLL_MS)
+  }
+  const arm = (delayMs: number): void => {
+    const timer = setTimeout(() => { void tick() }, delayMs)
+    timer.unref?.()
+    followUpTimers.set(name, timer)
+  }
+  arm(firstDelayMs)
+}
+
+/** Test hook: stop every follow-up chain. */
+export function _stopAwaitReadyFollowUpsForTest(): void {
+  for (const t of followUpTimers.values()) clearTimeout(t)
+  followUpTimers.clear()
+}
+
 function persistPendingResumes(): void {
   try { writePendingResumes(pendingResumes) }
   catch (err) { logger.warn({ err }, 'context-guard: pending-resume persist failed') }
@@ -84,6 +169,11 @@ function recordPendingResume(name: string, entry: PendingResume): void {
 }
 
 function dropPendingResume(name: string, why: string): void {
+  // The delivery hold ends with the obligation, whatever ended it (delivered,
+  // abandoned, guard disabled): queued messages must not wait for a resume
+  // that is no longer coming.
+  releaseResumeDeliveryHold(name)
+  awaitReadyObs.delete(name)
   if (!(name in pendingResumes)) return
   const { [name]: _dropped, ...rest } = pendingResumes
   pendingResumes = rest
@@ -104,6 +194,10 @@ export function restorePendingResumes(nowMs: number): string[] {
   const { live, expired } = restorableResumeStates(pendingResumes, nowMs)
   for (const [name, st] of live) {
     if (!guardStates.has(name)) guardStates.set(name, st)
+    // Same priority a fresh restart gets: hold deliveries for what is left of
+    // the window, and check readiness at the fast cadence, not 4.5 min later.
+    if (st.restartedAtMs !== null) holdDeliveriesForResume(name, st.restartedAtMs + RESUME_DELIVERY_HOLD_MS, nowMs)
+    scheduleAwaitReadyFollowUp(name)
   }
   if (expired.length > 0) {
     for (const name of expired) {
@@ -243,6 +337,10 @@ export function resumePrompt(
   handoffPath: string,
   hadHandoff: boolean,
   staleMinutes: HandoffStaleness = null,
+  /** The fresh session was seen working on another prompt before this one
+   *  could be delivered (a hand-sent continuation, a schedule, a Telegram
+   *  message). The resume then must not tear it off that work. */
+  tookOtherWorkFirst = false,
 ): string {
   const base =
     // Wording covers both tiers that lead here: "grew too large" is true at the
@@ -264,8 +362,16 @@ export function resumePrompt(
       ? `Első lépés: olvasd be ${handoffPath} -- ez az előző session átadója, DE ELAVULT: az utolsó ~${staleMinutes} perc munkája NINCS benne. ` +
         `A hiányzó szakaszt az élő forrásokból pótold (kanban-kommentek, inter-agent üzenetek, hot memóriák), MIELŐTT a handoff Next Steps-e szerint cselekednél. `
       : `Első lépés: olvasd be ${handoffPath} -- ez az előző session átadója. `
+  const interleaved = tookOtherWorkFirst
+    // Measured 2026-11-30: the supervisor's hand-sent continuation reached the
+    // fresh session first and it worked on that for 20+ minutes. A resume that
+    // arrives after such work must not read as "drop it and go back".
+    ? `FIGYELEM: a restart óta ez a session már kapott és végzett más munkát (üzenetet vagy feladatot), mielőtt ez a jelzés eljuthatott hozzád. ` +
+      `Azt NE hagyd félbe és ne csináld újra: ha az a handoff munkájának folytatása volt, a handoffot csak háttér-ellenőrzésként használd; ` +
+      `ha más feladat volt, a handoff szerinti munkát annak lezárása után folytasd. `
+    : ''
   return (
-    base + source +
+    base + source + interleaved +
     `Utána ellenőrizd a kanban tábládat (in_progress kártyák, assignee=${name}) és a hot memóriáidat, ` +
     `és FOLYTASD a megkezdett munkát magadtól. Ne kezdd elölről ami a handoff szerint már kész. ` +
     // RESPAWNZAJ822/PRODFAAG822: a fresh session acting on a resume goal is
@@ -294,11 +400,37 @@ function configDirFor(name: string): string | undefined {
   return name === MAIN_AGENT_ID ? undefined : (readAgentClaudeConfigDir(name) ?? undefined)
 }
 
-/** Operator notice for a resume give-up. Exported so the wording is pinned by a test. */
-export function resumeGiveUpNotice(name: string, handoffPath: string): string {
+/** What the guard saw of the fresh session before giving up (see AwaitReadyObservation). */
+export interface ResumeGiveUpObservation {
+  lastPaneState: string
+  everBusy: boolean
+  /** Minutes from the restart to the give-up, when known. */
+  sinceRestartMin?: number | null
+}
+
+/**
+ * Operator notice for a resume give-up. Exported so the wording is pinned by a test.
+ *
+ * Two different situations, two different truths (2026-11-30: a session that
+ * had been WORKING for 20 minutes was reported as one that "never became
+ * ready", which sent the supervisor hunting for a readiness-detection bug):
+ *  - the session was seen working on another prompt the whole time -> it is up,
+ *    it just never got the resume; say so, and that the handoff is unread;
+ *  - otherwise (never seen working) -> the old "not ready" notice, plus the last
+ *    pane state the guard saw, so the cause can be read off the notice.
+ */
+export function resumeGiveUpNotice(name: string, handoffPath: string, obs: ResumeGiveUpObservation | null = null): string {
+  if (obs?.everBusy) {
+    const span = typeof obs.sinceRestartMin === 'number' ? `${obs.sinceRestartMin} percig` : 'vegig'
+    return `[CONTEXT-GUARD] A(z) "${name}" agent restartja utan a friss session elindult, de a folytatasi (resume) prompt NEM ment ki: ` +
+      `a session a restart utan mas munkan dolgozott (egy masik prompt vagy uzenet ert oda elobb), es ${span} egyszer sem volt szabad. ` +
+      `Utolso megfigyelt pane-allapot: ${obs.lastPaneState}. Az agent fut, de a handoffot NEM kapta meg automatikusan. ` +
+      `Ha a futo munkaja nem a handoff folytatasa, add be neki kezzel: ${handoffPath}`
+  }
+  const seen = obs ? ` Utolso megfigyelt pane-allapot: ${obs.lastPaneState}.` : ''
   return `[CONTEXT-GUARD] A(z) "${name}" agent restartja utan a session ${READY_TIMEOUT_MS / 60_000} percen belul nem lett kesz, ` +
-    'ezert a folytatasi (resume) prompt NEM ment ki. Az agent vagy nem fut, vagy nem fogad promptot, vagy a handoff nelkul indult el. ' +
-    `Nezd meg a pane-t; ha all, add be neki kezzel a handoffot: ${handoffPath}`
+    'ezert a folytatasi (resume) prompt NEM ment ki. Az agent vagy nem fut, vagy nem fogad promptot, vagy a handoff nelkul indult el.' +
+    `${seen} Nezd meg a pane-t; ha all, add be neki kezzel a handoffot: ${handoffPath}`
 }
 
 /**
@@ -311,15 +443,20 @@ export function resumeGiveUpNotice(name: string, handoffPath: string): string {
  * BELA first, never straight to his Telegram. So the main agent's notice lands in its own inbox too: the router
  * delivers it once that session takes prompts, which is exactly when it can act on it. No new direct-Telegram path.
  */
-export async function reportResumeGiveUp(name: string, running = true): Promise<void> {
+export async function reportResumeGiveUp(name: string, running = true, obs: ResumeGiveUpObservation | null = null): Promise<void> {
   // PROGI msg 6136 (4), BELA msg 6137: an agent that is not running has nothing to resume into -- a stopped agent is
   // not an alarm. Log only; the pending-resume record is already dropped when the state leaves await-ready.
   if (!running) {
     logger.info({ name }, 'context-guard: resume given up for an agent that is not running -- no notice')
     return
   }
-  logger.warn({ name }, 'context-guard: resume give-up -- the restarted session never became ready, resume prompt not sent')
-  const text = resumeGiveUpNotice(name, handoffPathFor(name))
+  logger.warn(
+    { name, lastPaneState: obs?.lastPaneState ?? null, everBusy: obs?.everBusy ?? null },
+    obs?.everBusy
+      ? 'context-guard: resume give-up -- the restarted session was working on another prompt and was never free, resume prompt not sent'
+      : 'context-guard: resume give-up -- the restarted session never became ready, resume prompt not sent',
+  )
+  const text = resumeGiveUpNotice(name, handoffPathFor(name), obs)
   try {
     // Sender 'system', like the restart gate's alert (cbef8ef4): written in the SUB-agent's name it counted as that
     // agent's own pending outbound work (getDispatchedPendingStats) and held its /clear gate shut (PROGI msg 6136 (4)).
@@ -498,6 +635,30 @@ async function performRestart(name: string): Promise<void> {
 }
 
 /**
+ * Record what an await-ready check saw, and log every CHANGE of it. The
+ * 'waiting for restarted session' decision is a none and logged nothing, so on
+ * 2026-11-30 the only trace of 20 minutes of checks was the final give-up --
+ * which then had to be reconstructed from transcripts. One line per change
+ * (not per 10 s check) keeps the log readable.
+ */
+function noteAwaitReadyObservation(name: string, state: GuardState, paneState: string, sessionReady: boolean, nowMs: number): void {
+  const prev = awaitReadyObs.get(name)
+  const seen = sessionReady ? 'ready' : paneState
+  const next: AwaitReadyObservation = {
+    lastPaneState: seen,
+    everBusy: (prev?.everBusy ?? false) || paneState === 'busy',
+    extensionLogged: prev?.extensionLogged ?? false,
+  }
+  awaitReadyObs.set(name, next)
+  if (prev?.lastPaneState !== seen) {
+    logger.info(
+      { name, pane: seen, sinceRestartS: state.restartedAtMs ? Math.round((nowMs - state.restartedAtMs) / 1000) : null },
+      'context-guard: await-ready observation',
+    )
+  }
+}
+
+/**
  * How recent a transcript turn line has to be for an idle-looking pane to
  * still count as mid-turn when a restart is about to fire (upstream 9d6b614b).
  * It only has to cover the moment the pane reads idle between two tool calls
@@ -538,8 +699,12 @@ export async function checkAgent(name: string, nowMs: number): Promise<void> {
 
   // Only pay for the tmux/transcript probes a decision can actually use.
   const needPct = state.phase === 'idle' || state.phase === 'await-handoff'
-  const pane = running && needPct ? capturePane(session) : null
-  const sessionReady = running && state.phase === 'await-ready'
+  const awaitingReady = state.phase === 'await-ready'
+  // await-ready captures the pane too: what the fresh session is doing (busy
+  // with another prompt vs. not up) decides between keeping the resume owed
+  // and giving up, and it is what the supervisor is told when it does not go out.
+  const pane = running && (needPct || awaitingReady) ? capturePane(session) : null
+  const sessionReady = running && awaitingReady
     ? await isSessionReadyForPrompt(session)
     : false
   // One classification, two distinct signals: 'idle' (safe to restart) and
@@ -547,6 +712,15 @@ export async function checkAgent(name: string, nowMs: number): Promise<void> {
   // (error banner, modal, unknown surface) is treated as NOT busy, so a
   // wedged pane still gets the restart that is its only way out.
   const paneState = pane !== null ? detectPaneState(pane) : 'unknown'
+  // await-ready "working" signal: a busy pane, or -- past the ready deadline,
+  // where it decides between waiting and giving up -- a transcript turn line
+  // younger than RESTART_TURN_QUIET_MS (the pane reads idle for a moment
+  // between two tool calls of a running turn). Read only when it can matter.
+  const awaitReadyWorking = awaitingReady && running && !sessionReady && (
+    paneState === 'busy' ||
+    (nowMs >= state.deadlineMs && ((turnAt) => turnAt !== null && nowMs - turnAt < RESTART_TURN_QUIET_MS)(guardLastTurnActivityMs(name)))
+  )
+  if (awaitingReady && running) noteAwaitReadyObservation(name, state, paneState, sessionReady, nowMs)
   const inputs: GuardInputs = {
     nowMs,
     running,
@@ -554,7 +728,7 @@ export async function checkAgent(name: string, nowMs: number): Promise<void> {
     // tiers need the (transcript-reading) pct probe.
     pct: running && needPct && cfg.enabled ? measurePct(name, cfg.limitTokens) : null,
     paneIdle: paneState === 'idle',
-    paneBusy: paneState === 'busy',
+    paneBusy: awaitingReady ? awaitReadyWorking : paneState === 'busy',
     sessionReady,
     handoffMtime: needPct ? handoffMtime(name) : null,
     paneSaturated: pane !== null ? paneShowsContextSaturation(pane) : false,
@@ -570,6 +744,10 @@ export async function checkAgent(name: string, nowMs: number): Promise<void> {
   }
 
   let decision = decideGuard(state, inputs, cfg)
+  // Copy of the await-ready observation, taken before the state commit below
+  // can clear it (dropPendingResume): the give-up notice and the resume
+  // wording both need it.
+  const obsBefore = awaitReadyObs.get(name) ? { ...awaitReadyObs.get(name)! } : null
 
   // An idle-looking pane is not a finished turn. Between two tool calls of a
   // running turn the pane can read idle (the gap the restart gate's transcript
@@ -639,7 +817,24 @@ export async function checkAgent(name: string, nowMs: number): Promise<void> {
     dropPendingResume(name, decision.reason)
   }
   if (decision.action === 'none') {
-    if (decision.reason === RESUME_GIVE_UP_REASON) await reportResumeGiveUp(name, running)
+    if (decision.reason === RESUME_GIVE_UP_REASON) {
+      // dropPendingResume (above) already cleared the observation; obsBefore
+      // was copied before that, so the notice can still say what the guard saw.
+      await reportResumeGiveUp(name, running, obsBefore && {
+        ...obsBefore,
+        sinceRestartMin: state.restartedAtMs ? Math.round((nowMs - state.restartedAtMs) / 60_000) : null,
+      })
+    }
+    if (decision.reason === RESUME_DEFERRED_BUSY_REASON) {
+      const o = awaitReadyObs.get(name)
+      if (o && !o.extensionLogged) {
+        o.extensionLogged = true
+        logger.warn(
+          { name, sinceRestartMin: state.restartedAtMs ? Math.round((nowMs - state.restartedAtMs) / 60_000) : null, capMin: RESUME_BUSY_CAP_MS / 60_000 },
+          'context-guard: ready deadline passed but the restarted session is working on another prompt -- resume kept owed until the cap',
+        )
+      }
+    }
     // Idle-flush non-decisions carry the measurement that blocked them
     // ("quiet for only 4m of 20m"), which is the only way to see the tier
     // failing to reach its threshold. It matters because the idle clock is the
@@ -697,11 +892,17 @@ export async function checkAgent(name: string, nowMs: number): Promise<void> {
           // Persisted only AFTER the restart succeeded, so a
           // failed rescue (rolled back below) never leaves an obligation that
           // would send "continue from your handoff" into the OLD pane.
+          const restartedAtMs = Date.now()
           recordPendingResume(name, {
-            restartedAtMs: Date.now(),
+            restartedAtMs,
             handoffStaleMinutes: decision.nextState.handoffStaleMinutes,
             reason: decision.reason,
           })
+          // The resume must be the fresh session's first prompt: hold the
+          // other prompt paths for a bounded window and check readiness at the
+          // fast cadence instead of on the next 5-minute sweep.
+          holdDeliveriesForResume(name, restartedAtMs + RESUME_DELIVERY_HOLD_MS, restartedAtMs)
+          scheduleAwaitReadyFollowUp(name)
         } catch (err) {
           // RESTARTRACE901 (ported from upstream Szotasz/marveen f78bfe63a,
           // 2026-09-10): guardStates was advanced to the post-restart phase
@@ -752,7 +953,7 @@ export async function checkAgent(name: string, nowMs: number): Promise<void> {
         try {
           outcome = await sendPromptToSession(
             session,
-            resumePrompt(name, handoffPathFor(name), hadHandoff, state.handoffStaleMinutes),
+            resumePrompt(name, handoffPathFor(name), hadHandoff, state.handoffStaleMinutes, obsBefore?.everBusy === true),
           )
         } catch (err) {
           // Not retried: a throw from the tmux layer can come after part of
@@ -871,7 +1072,9 @@ export function startContextGuardRunner(): NodeJS.Timeout {
     try {
       const now = Date.now()
       for (const name of guardSweepAgentNames()) {
-        try { await checkAgent(name, now) } catch (err) { logger.debug({ err, agent: name }, 'context-guard: agent check error') }
+        // Through the per-agent lock: an await-ready follow-up may be deciding
+        // for the same agent right now (it then simply gets this sweep's turn).
+        try { await checkAgentExclusive(name, now) } catch (err) { logger.debug({ err, agent: name }, 'context-guard: agent check error') }
       }
     } finally {
       tickRunning = false

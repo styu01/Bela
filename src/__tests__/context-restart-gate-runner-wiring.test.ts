@@ -355,6 +355,50 @@ describe('context-restart-gate persistent-block alert envelope', () => {
     expect(calls().length).toBe(2)
     expect(String(calls()[1][2])).toContain('FIGYELEM: ugyanez az ok 130 perce valtozatlan')
   })
+  // PROGI2 7329 / BELA 7320 (2026-11-30): a 124-minute streak whose CURRENT reason
+  // (hard-guard-armed) had held for 4 minutes was alerted as "the same reason
+  // unchanged for 124 minutes". The escalation is measured on the reason's own clock.
+  it('does not call a reason that changed inside the streak "unchanged"; escalates once that reason itself is old', async () => {
+    const { getHardGuardPhase } = await import('../web/context-guard-runner.js')
+    const name = 'alert-reason-change'
+    writeGateConfig(name, { enabled: true, thresholdTokens: 100, persistentBlockAlertMs: 60_000 })
+    vi.mocked(readContextTokensFromProjectDir).mockReturnValue(500)
+    vi.mocked(hasBlockingKanbanCardForAssignee).mockReturnValue(true)
+    vi.mocked(getHardGuardPhase).mockReturnValue('idle')
+    const t0 = Date.now()
+    const calls = () => vi.mocked(createAgentMessage).mock.calls.filter((c) => String(c[2]).startsWith('[CONTEXT-RESTART-GATE-RIASZTAS]'))
+    try {
+      await checkAgent(name, t0)                       // streak + kanban reason start
+      await checkAgent(name, t0 + 2 * 60_000)          // first alert, kanban
+      vi.mocked(getHardGuardPhase).mockReturnValue('await-handoff')
+      await checkAgent(name, t0 + 120 * 60_000)        // reason changes: hard-guard-armed starts now
+      const n = calls().length
+      await checkAgent(name, t0 + 124 * 60_000)        // the 2026-11-30 shape: streak 124, reason 4
+      expect(calls().length).toBe(n + 1)
+      const text = String(calls()[n][2])
+      expect(text).toContain('124 perce folyamatosan blokkolt')
+      expect(text).toContain('Ok: hard-guard-armed (phase: await-handoff) (ez az ok 4 perce all fenn')
+      expect(text).not.toContain('FIGYELEM: ugyanez az ok')
+      expect(readGateRunState(name)).toMatchObject({ blockReason: 'hard-guard-armed', blockReasonSince: t0 + 120 * 60_000 })
+      await checkAgent(name, t0 + 244 * 60_000)        // the same reason has now held for 124 minutes
+      expect(String(calls()[calls().length - 1][2])).toContain('FIGYELEM: ugyanez az ok 124 perce valtozatlan')
+    } finally {
+      vi.mocked(getHardGuardPhase).mockReturnValue('idle')
+    }
+  })
+
+  it('a reason detail change (counts in parentheses) is the same reason', async () => {
+    const { blockReasonKey, nextBlockReasonClock } = await import('../context-restart-gate.js')
+    expect(blockReasonKey('pending-outbound-messages (3 within 2h cutoff)')).toBe('pending-outbound-messages')
+    expect(blockReasonKey('hard-guard-armed (phase: await-ready)')).toBe('hard-guard-armed')
+    expect(blockReasonKey('pane-busy (mid-turn, not safe)')).not.toBe(blockReasonKey('pane-typing (mid-turn, not safe)'))
+    const a = nextBlockReasonClock({ blockReason: null, blockReasonSince: null }, 'pending-outbound-messages (3 within 2h cutoff)', 100, 1_000)
+    expect(a).toEqual({ blockReason: 'pending-outbound-messages', blockReasonSince: 1_000 })
+    expect(nextBlockReasonClock(a, 'pending-outbound-messages (1 within 2h cutoff)', 100, 9_000)).toEqual(a)
+    expect(nextBlockReasonClock(a, 'pane-busy (mid-turn, not safe)', 100, 9_000)).toEqual({ blockReason: 'pane-busy', blockReasonSince: 9_000 })
+    // the streak ended -> the reason clock ends with it
+    expect(nextBlockReasonClock(a, 'pane-busy (mid-turn, not safe)', null, 9_000)).toEqual({ blockReason: null, blockReasonSince: null })
+  })
 })
 
 // KISPROGI 6543 F3: a stopped sub-agent (on-demand autobot/iris, or one stopped on purpose) used to be probed on every
@@ -380,17 +424,18 @@ describe('context-restart-gate: a stopped sub-agent is not probed', () => {
   it('clears a stale block streak and pre-clear notice once the agent is stopped, keeps the rest', async () => {
     const name = 'stopped-with-streak'
     writeGateConfig(name, { enabled: true, thresholdTokens: 100, persistentBlockAlertMs: 60_000 })
-    writeGateRunState(name, { firstBlockedAt: 1000, lastAlertAt: 2000, lastClearAt: 3000, preClearNoticeAt: 4000, pendingWakeAt: 5000 })
+    writeGateRunState(name, { firstBlockedAt: 1000, lastAlertAt: 2000, lastClearAt: 3000, preClearNoticeAt: 4000, pendingWakeAt: 5000, blockReason: 'pane-busy', blockReasonSince: 1000 })
     vi.mocked(agentPositivelyStopped).mockReturnValue(true)
     await checkAgent(name, Date.now())
-    expect(readGateRunState(name)).toEqual({ firstBlockedAt: null, lastAlertAt: 2000, lastClearAt: 3000, preClearNoticeAt: null, pendingWakeAt: 5000 })
+    // The per-reason clock belongs to the same gone session as the streak (PROGI2 7329).
+    expect(readGateRunState(name)).toEqual({ firstBlockedAt: null, lastAlertAt: 2000, lastClearAt: 3000, preClearNoticeAt: null, pendingWakeAt: 5000, blockReason: null, blockReasonSince: null })
     expect(execFileSyncMock).not.toHaveBeenCalled()
   })
 
   it("a restarted agent does not inherit the old streak: no immediate persistent-block alert", async () => {
     const name = 'stopped-then-running'
     writeGateConfig(name, { enabled: true, thresholdTokens: 100, persistentBlockAlertMs: 60_000 })
-    writeGateRunState(name, { firstBlockedAt: 1000, lastAlertAt: null, lastClearAt: null, preClearNoticeAt: null, pendingWakeAt: null })
+    writeGateRunState(name, { firstBlockedAt: 1000, lastAlertAt: null, lastClearAt: null, preClearNoticeAt: null, pendingWakeAt: null, blockReason: null, blockReasonSince: null })
     vi.mocked(agentPositivelyStopped).mockReturnValue(true)
     const t0 = Date.now()
     await checkAgent(name, t0)
@@ -424,7 +469,7 @@ describe('context-restart-gate: a stopped sub-agent is not probed', () => {
   it('KISPROGI 6584 K2: a running agent whose run-state probe timed out keeps its block streak (no reset)', async () => {
     const name = 'probe-timeout'
     writeGateConfig(name, { enabled: true, thresholdTokens: 100, persistentBlockAlertMs: 60 * 60_000 })
-    writeGateRunState(name, { firstBlockedAt: 1000, lastAlertAt: null, lastClearAt: null, preClearNoticeAt: 4000, pendingWakeAt: null })
+    writeGateRunState(name, { firstBlockedAt: 1000, lastAlertAt: null, lastClearAt: null, preClearNoticeAt: 4000, pendingWakeAt: null, blockReason: null, blockReasonSince: null })
     vi.mocked(agentPositivelyStopped).mockReturnValue(false)  // what a timed-out list-sessions now gives
     vi.mocked(readContextTokensFromProjectDir).mockReturnValue(500)
     vi.mocked(hasBlockingKanbanCardForAssignee).mockReturnValue(true)

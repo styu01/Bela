@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { PROJECT_ROOT } from '../config.js'
 import { atomicWriteFileSync } from './atomic-write.js'
-import { INITIAL_GUARD_STATE, type GuardState, type HandoffStaleness } from '../context-guard.js'
+import { INITIAL_GUARD_STATE, RESUME_BUSY_CAP_MS, type GuardState, type HandoffStaleness } from '../context-guard.js'
 
 // The context-guard's "restarted, resume prompt
 // still owed" state used to live ONLY in the runner's in-memory guardStates
@@ -26,8 +26,11 @@ export const PENDING_RESUME_PATH = join(PROJECT_ROOT, 'store', 'context-guard-pe
  * hours or days later, after it has long moved on to other work. 30 minutes
  * covers a dashboard restart plus the runner's 4.5-minute initial delay with a
  * wide margin, and is still short enough that the handoff is recent work.
+ * Defined FROM RESUME_BUSY_CAP_MS (not a second 30-minute literal): the
+ * in-memory busy-session extension and the persisted obligation must end at
+ * the same instant, or a dashboard restart would cut or stretch it.
  */
-export const PENDING_RESUME_TTL_MS = 30 * 60_000
+export const PENDING_RESUME_TTL_MS = RESUME_BUSY_CAP_MS
 
 export interface PendingResume {
   /** When the fresh restart completed (ms). The TTL is measured from here. */
@@ -101,7 +104,9 @@ export function restorableResumeStates(
       phase: 'await-ready',
       deadlineMs,
       handoffStaleMinutes: entry.handoffStaleMinutes,
+      restartedAtMs: restartedAt,
     })
   }
   return { live, expired }
 }
+

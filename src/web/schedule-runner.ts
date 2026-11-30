@@ -53,6 +53,7 @@ import {
   dismissResumeSummaryModalIfPresent,
   dismissModelConsentDialogIfPresent,
 } from './agent-process.js'
+import { resumeDeliveryHoldActive } from './resume-delivery-hold.js'
 import { isRestartInFlight } from './restart-lock.js'
 import { MAIN_CHANNELS_SESSION } from './main-agent.js'
 import { sendTelegramMessage, resolveTelegramBotToken } from './telegram.js'
@@ -1097,6 +1098,15 @@ async function attemptFireTask(
   // will process it at the next idle slot. This prevents the infinite
   // retry loop observed when the target session stays busy for hours
   // (275 retries overnight in production).
+  // A guard-restarted session owes its context-guard resume prompt FIRST
+  // (bounded hold, context-guard-resume-store.ts). About ORDER, not busy-ness,
+  // so forceSend defers too: the caller turns 'busy' into a retry row (a
+  // skipIfBusy tick is dropped, as its owner chose for any busy tick).
+  if (resumeDeliveryHoldActive(agentName)) {
+    logger.info({ task: task.name, agent: agentName, session }, 'Schedule target owes its context-guard resume prompt first, deferring')
+    return 'busy'
+  }
+
   if (!task.forceSend && !(await isSessionReadyForPrompt(session, host))) {
     // Distinguish a first-run gate (fresh-install folder-trust / login picker
     // parked forever) from an ordinary busy turn: the retry row's reason then

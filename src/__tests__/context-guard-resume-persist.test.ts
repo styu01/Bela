@@ -182,7 +182,12 @@ describe('context-guard resume obligation across a dashboard restart', () => {
     // Process 1: the saturation net restarts boni (two confirming sweeps).
     h.pane = SATURATED_PANE
     const first = await bootDashboard()
-    await vi.advanceTimersByTimeAsync(INITIAL_DELAY_MS + INTERVAL_MS)
+    // The two confirming sweeps run at INITIAL_DELAY_MS and at the first
+    // interval tick (INTERVAL_MS); the restart happens on the second. PROGI2
+    // 7329: the fast follow-up then checks AWAIT_READY_FIRST_CHECK_MS later,
+    // so the dashboard has to die inside that window for the resume to be
+    // left to the next process -- advance just past the restart.
+    await vi.advanceTimersByTimeAsync(INTERVAL_MS + 1_000)
     expect(h.restartAgentProcess).toHaveBeenCalledTimes(1)
     expect(first.getHardGuardPhase('boni')).toBe('await-ready')
     expect(Object.keys(readPending())).toEqual(['boni'])
@@ -193,6 +198,9 @@ describe('context-guard resume obligation across a dashboard restart', () => {
     // the whole of its timer state.)
     for (const t of timers) clearInterval(t)
     timers = []
+    // PROGI2 7329: the dying process also takes its fast await-ready follow-up
+    // timer with it (in a real restart the whole process is gone).
+    first._stopAwaitReadyFollowUpsForTest()
     h.pane = null
 
     // Process 2: nothing in memory, only the file.
@@ -233,13 +241,15 @@ describe('context-guard resume obligation across a dashboard restart', () => {
     writePending({ boni: { restartedAtMs: T0, handoffStaleMinutes: null, reason: 'x' } })
 
     const runner = await bootDashboard()
-    await vi.advanceTimersByTimeAsync(INITIAL_DELAY_MS)
+    // PROGI2 7329: a restored obligation is checked on the fast follow-up
+    // cadence, not first at the 4.5-minute initial sweep.
+    await vi.advanceTimersByTimeAsync(runner.AWAIT_READY_FIRST_CHECK_MS)
     expect(resumeCalls()).toHaveLength(1)
     expect(runner.getHardGuardPhase('boni')).toBe('await-ready')
     expect(readPending()).toHaveProperty('boni')
 
     h.sendOutcome = 'sent'
-    await vi.advanceTimersByTimeAsync(INTERVAL_MS)
+    await vi.advanceTimersByTimeAsync(runner.AWAIT_READY_POLL_MS)
     expect(resumeCalls()).toHaveLength(2)
     expect(readPending()).toEqual({})
   })

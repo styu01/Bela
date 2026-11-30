@@ -50,6 +50,7 @@ import { getPendingMessages } from '../db.js'
 import { getEffectiveSettingValue } from '../settings-store.js'
 import { MAIN_CHANNELS_SESSION } from './main-agent.js'
 import { isSessionReadyForPrompt, sendPromptToSession, sessionExistsOnHost } from './agent-process.js'
+import { resumeDeliveryHoldActive } from './resume-delivery-hold.js'
 import { sendAlert } from './channel-monitor.js'
 
 export const INBOX_NUDGE_INITIAL_DELAY_MS = 55_000 // free slot (taken: 5/10/20/25/30/35/40/45/50/90s)
@@ -238,6 +239,10 @@ async function tick(): Promise<void> {
       return
     }
     if (state.absenceLogged) state = { ...state, absenceLogged: false }
+
+    // The main agent may owe a context-guard resume prompt after a guard
+    // restart: it goes first (bounded hold, see context-guard-resume-store.ts).
+    if (resumeDeliveryHoldActive(MAIN_AGENT_ID, now)) return
 
     if (!(await isSessionReadyForPrompt(MAIN_CHANNELS_SESSION, null))) {
       // Busy is the NORMAL skip path (silent); surface a long busy-wait spell

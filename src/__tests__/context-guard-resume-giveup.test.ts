@@ -91,7 +91,8 @@ describe('resume give-up', () => {
     const body = RUNNER_SRC.slice(start, end)
     const noneBranch = body.indexOf("if (decision.action === 'none') {")
     expect(noneBranch).toBeGreaterThan(-1)
-    const wiring = body.indexOf('if (decision.reason === RESUME_GIVE_UP_REASON) await reportResumeGiveUp(name, running)')
+    // PROGI2 7329: the notice now carries what the guard saw of the fresh session (obsBefore).
+    const wiring = body.indexOf('await reportResumeGiveUp(name, running, obsBefore')
     expect(wiring).toBeGreaterThan(noneBranch)
     // inside the none-branch: before that branch's own early return
     expect(wiring).toBeLessThan(body.indexOf('return', noneBranch))
